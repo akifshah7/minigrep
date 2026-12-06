@@ -98,6 +98,32 @@ fn carriage_return_with_no_line_feed_after_it_is_part_of_the_line() {
     assert_eq!(stdout, b"one fish\r\n");
 }
 
+// A part is printed with the bytes it has. The line ending is no part of
+// the line, so each part ends in `\n`, also from a line that ends in `\r\n`.
+#[test]
+fn o_prints_the_parts_exactly_and_ends_each_with_a_newline() {
+    let content: &[u8] = b"caf\xe9 fish \xff\xfe fish\r\nred fish\nlast fish";
+    let (code, stdout) = search(&["-o", r"(?-u:[^ ]+) fish"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"caf\xe9 fish\n\xff\xfe fish\nred fish\nlast fish\n");
+    // `.` is one valid character, so a part ends before a byte that is not.
+    let (code, stdout) = search(&["-o", ".+"], b"ab\xffcd\r\n");
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"ab\ncd\n");
+}
+
+#[test]
+fn o_prints_no_part_of_a_binary_file() {
+    let dir = dir();
+    fs::write(dir.path().join("a.bin"), b"one fish\n\0\n").unwrap();
+    minigrep(&dir)
+        .args(["-o", "fish", "a.bin"])
+        .assert()
+        .code(0)
+        .stdout("")
+        .stderr(binary_file_matches("a.bin"));
+}
+
 #[test]
 fn empty_file_has_no_lines_to_match() {
     assert_eq!(search(&[""], b""), (Some(1), Vec::new()));

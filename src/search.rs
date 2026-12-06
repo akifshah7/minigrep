@@ -1,6 +1,9 @@
 //! Line handling: reading bytes, splitting lines and selecting the ones to print.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead};
+use std::mem;
+use std::ops::Range;
 
 use termcolor::WriteColor;
 
@@ -39,11 +42,26 @@ pub enum Binary {
     Skip,
 }
 
+/// How many of the lines around a selected line are printed with it. They are
+/// the context lines. Only `Output::Lines` has any.
+#[derive(Clone, Copy)]
+pub struct Context {
+    /// The lines before a selected line.
+    pub before: usize,
+    /// The lines after a selected line.
+    pub after: usize,
+}
+
 pub struct Options {
     pub output: Output,
     /// Select the lines that do not match, in place of the ones that do.
     pub invert: bool,
     pub binary: Binary,
+    pub context: Context,
+    /// Stop reading the input once this many lines have been selected. The
+    /// context lines after the last of them are still read and printed.
+    /// `u64::MAX` is no limit.
+    pub max_count: u64,
 }
 
 /// What a search came to.
@@ -66,6 +84,16 @@ pub enum Found {
 /// An input is binary from its first NUL byte on: in the first chunk read, if
 /// that holds one, and otherwise from the first line that does. `Binary` says
 /// what becomes of it.
+///
+/// A line is printed once, in its place, however many selected lines it is
+/// near: as a selected line if it is one, and as a context line otherwise.
+/// The printer is handed the parts of it that match as well, if it has a
+/// use for them.
+///
+/// Once `max_count` lines have been selected, no line is looked at again to
+/// see whether it is selected. The lines after the last selected line are
+/// context lines whatever is on them, and the input is read no further than
+/// the last of them.
 pub fn search<R: BufRead, W: WriteColor>(
     mut input: R,
     matcher: &Matcher,
@@ -84,10 +112,33 @@ pub fn search<R: BufRead, W: WriteColor>(
             return Ok(Found::Nothing);
         }
     }
+    let context = if prints_lines {
+        options.context
+    } else {
+        Context { before: 0, after: 0 }
+    };
     let mut line = Vec::new();
     let mut number = 0u64;
     let mut selected = 0u64;
-    loop {
+    // The lines just before the current one that have not been printed,
+    // oldest first: no more than `context.before`, and none while lines are
+    // still being printed after a selected line.
+    let mut before: VecDeque<Vec<u8>> = VecDeque::new();
+    // Buffers to read a line into, so that a line can be kept without
+    // copying it.
+    let mut spare: Vec<Vec<u8>> = Vec::new();
+    // How many of the lines from here on are printed for coming after a
+    // selected line.
+    let mut after = 0usize;
+    let mut lines = Lines {
+        wants_parts: printer.wants_parts(),
+        printer,
+        matcher,
+        invert: options.invert,
+        parts: Vec::new(),
+    };
+    let mut at_max_count = options.max_count == 0;
+    while !at_max_count {
         line.clear();
         if input.read_until(b'\n', &mut line).map_err(Error::Read)? == 0 {
             break;
@@ -105,26 +156,105 @@ pub fn search<R: BufRead, W: WriteColor>(
             }
             selected += 1;
             match options.output {
-                Output::Lines => printer.selected(number, &line).map_err(Error::Write)?,
+                Output::Lines => {
+                    let first = number - before.len() as u64;
+                    for (earlier, kept) in (first..).zip(&before) {
+                        lines.context(earlier, kept).map_err(Error::Write)?;
+                    }
+                    spare.extend(before.drain(..));
+                    lines.selected(number, &line).map_err(Error::Write)?;
+                    after = context.after;
+                }
                 Output::Count => {}
                 // One selected line is enough for these two, so the rest of
                 // the input is not read.
                 Output::FileName => {
-                    printer.file_name_only().map_err(Error::Write)?;
+                    lines.printer.file_name_only().map_err(Error::Write)?;
                     break;
                 }
                 Output::Quiet => break,
             }
+            at_max_count = selected == options.max_count;
+        } else if !binary {
+            // A line of binary input is no more printed as context than as a
+            // selected line.
+            if after > 0 {
+                lines.context(number, &line).map_err(Error::Write)?;
+                after -= 1;
+            } else if context.before > 0 {
+                let mut kept = if before.len() == context.before {
+                    before.pop_front().unwrap_or_default()
+                } else {
+                    spare.pop().unwrap_or_default()
+                };
+                mem::swap(&mut kept, &mut line);
+                before.push_back(kept);
+            }
         }
     }
+    // Only reaching `max_count` leaves lines to print after the last
+    // selected line. At the end of the input there are none, and reading on
+    // would ask a terminal for more.
+    while at_max_count && after > 0 {
+        line.clear();
+        if input.read_until(b'\n', &mut line).map_err(Error::Read)? == 0 {
+            break;
+        }
+        number += 1;
+        // No line was selected in binary input, so the input is text up to
+        // here.
+        if has_nul(&line) {
+            break;
+        }
+        lines.context(number, &line).map_err(Error::Write)?;
+        after -= 1;
+    }
     if let Output::Count = options.output {
-        printer.count(selected).map_err(Error::Write)?;
+        lines.printer.count(selected).map_err(Error::Write)?;
     }
     Ok(if selected > 0 {
         Found::Selected
     } else {
         Found::Nothing
     })
+}
+
+/// Hands the lines of an input to the printer, with the parts of them that
+/// match if the printer wants those.
+struct Lines<'a, W> {
+    printer: &'a mut Printer<W>,
+    matcher: &'a Matcher,
+    invert: bool,
+    wants_parts: bool,
+    /// Where the parts of the line being printed are put.
+    parts: Vec<Range<usize>>,
+}
+
+impl<W: WriteColor> Lines<'_, W> {
+    fn selected(&mut self, number: u64, line: &[u8]) -> io::Result<()> {
+        // With `invert` a selected line is one that does not match, and has
+        // no part that does.
+        self.find_parts(line, !self.invert);
+        self.printer.selected(number, line, &self.parts)
+    }
+
+    fn context(&mut self, number: u64, line: &[u8]) -> io::Result<()> {
+        // A context line is one that is not selected, so it matches only
+        // with `invert`. A line after the last one that `max_count` allows
+        // is taken the same way, whatever is on it.
+        self.find_parts(line, self.invert);
+        self.printer.context(number, line, &self.parts)
+    }
+
+    /// Fills `parts` for a line that matches or does not. The parts are
+    /// places in the line without its line ending, so in the line too.
+    fn find_parts(&mut self, line: &[u8], matches: bool) {
+        if self.wants_parts && matches {
+            self.matcher.find_parts(strip_terminator(line), &mut self.parts);
+        } else {
+            self.parts.clear();
+        }
+    }
 }
 
 fn has_nul(bytes: &[u8]) -> bool {
@@ -149,11 +279,30 @@ mod tests {
     use termcolor::NoColor;
 
     const fn options(output: Output, invert: bool) -> Options {
+        with_context(output, invert, 0, 0)
+    }
+
+    const fn with_context(output: Output, invert: bool, before: usize, after: usize) -> Options {
         Options {
             output,
             invert,
             binary: Binary::Report,
+            context: Context { before, after },
+            max_count: u64::MAX,
         }
+    }
+
+    /// The same search, stopped after this many selected lines.
+    const fn max_count(max_count: u64, options: Options) -> Options {
+        Options {
+            max_count,
+            ..options
+        }
+    }
+
+    /// A search that prints lines, with this many lines of context.
+    const fn lines(before: usize, after: usize) -> Options {
+        with_context(Output::Lines, false, before, after)
     }
 
     /// The same search of a file that was found under a folder.
@@ -167,6 +316,8 @@ mod tests {
             },
             invert: options.invert,
             binary: Binary::Skip,
+            context: options.context,
+            max_count: options.max_count,
         }
     }
 
@@ -198,6 +349,8 @@ mod tests {
         let printer_options = printer::Options {
             file_name: false,
             line_number,
+            group_separator: false,
+            only_matching: false,
         };
         let mut printer = Printer::new(&mut out, printer_options);
         printer.begin_file(Path::new("input.txt"));
@@ -313,6 +466,8 @@ mod tests {
         let printer_options = printer::Options {
             file_name: false,
             line_number: true,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, printer_options);
@@ -388,6 +543,8 @@ mod tests {
         let printer_options = printer::Options {
             file_name: false,
             line_number: false,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, printer_options);
@@ -439,6 +596,8 @@ mod tests {
             let printer_options = printer::Options {
                 file_name: false,
                 line_number: false,
+                group_separator: false,
+                only_matching: false,
             };
             let mut out = NoColor::new(Vec::new());
             let mut printer = Printer::new(&mut out, printer_options);
@@ -543,6 +702,8 @@ mod tests {
         let printer_options = printer::Options {
             file_name: false,
             line_number: false,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, printer_options);
@@ -675,6 +836,613 @@ mod tests {
         assert_eq!(out, b"");
     }
 
+    /// Searches for `fish` with context lines. Gives what was printed, with
+    /// line numbers and the `--` between groups.
+    fn context(options: &Options, input: &[u8]) -> Vec<u8> {
+        let (found, out) = context_in_chunks(options, 1024, input);
+        assert_eq!(found, Found::Selected);
+        out
+    }
+
+    /// The same for input that is read in chunks of `chunk` bytes, with what
+    /// the search came to.
+    fn context_in_chunks(options: &Options, chunk: usize, input: &[u8]) -> (Found, Vec<u8>) {
+        printed(false, options, chunk, input)
+    }
+
+    /// Searches for `fish` in input that is read in chunks of `chunk` bytes.
+    /// Gives what the search came to and what was printed, with line numbers
+    /// and the `--` between groups: the lines, or only the parts of them
+    /// that match.
+    fn printed(
+        only_matching: bool,
+        options: &Options,
+        chunk: usize,
+        input: &[u8],
+    ) -> (Found, Vec<u8>) {
+        let matcher = matching("fish");
+        let printer_options = printer::Options {
+            file_name: false,
+            line_number: true,
+            group_separator: true,
+            only_matching,
+        };
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, printer_options);
+        printer.begin_file(Path::new("input.txt"));
+        let input = io::BufReader::with_capacity(chunk, input);
+        let found = search(input, &matcher, options, &mut printer).unwrap();
+        (found, out.into_inner())
+    }
+
+    /// Ten lines, with `fish` on the fourth and the eighth.
+    const TEN: &[u8] = b"a\nb\nc\nfish 4\ne\nf\ng\nfish 8\ni\nj\n";
+
+    #[test]
+    fn after_context_prints_the_lines_after_a_selected_line() {
+        assert_eq!(context(&lines(0, 1), TEN), b"4:fish 4\n5-e\n--\n8:fish 8\n9-i\n");
+        assert_eq!(
+            context(&lines(0, 2), TEN),
+            b"4:fish 4\n5-e\n6-f\n--\n8:fish 8\n9-i\n10-j\n"
+        );
+    }
+
+    #[test]
+    fn before_context_prints_the_lines_before_a_selected_line() {
+        assert_eq!(context(&lines(1, 0), TEN), b"3-c\n4:fish 4\n--\n7-g\n8:fish 8\n");
+        assert_eq!(
+            context(&lines(2, 0), TEN),
+            b"2-b\n3-c\n4:fish 4\n--\n6-f\n7-g\n8:fish 8\n"
+        );
+    }
+
+    #[test]
+    fn before_and_after_context_can_differ() {
+        assert_eq!(
+            context(&lines(2, 1), TEN),
+            b"2-b\n3-c\n4:fish 4\n5-e\n6-f\n7-g\n8:fish 8\n9-i\n"
+        );
+        assert_eq!(
+            context(&lines(1, 0), b"a\nfish 2\nc\nd\ne\nfish 6\n"),
+            b"1-a\n2:fish 2\n--\n5-e\n6:fish 6\n"
+        );
+    }
+
+    #[test]
+    fn no_context_prints_only_the_selected_lines() {
+        assert_eq!(context(&lines(0, 0), TEN), b"4:fish 4\n--\n8:fish 8\n");
+    }
+
+    #[test]
+    fn context_stops_at_the_start_and_at_the_end_of_the_input() {
+        let input = b"fish 1\nb\nc\nd\ne\nf\ng\nfish 8\n";
+        assert_eq!(
+            context(&lines(3, 3), input),
+            b"1:fish 1\n2-b\n3-c\n4-d\n5-e\n6-f\n7-g\n8:fish 8\n"
+        );
+        assert_eq!(context(&lines(2, 2), b"a\nfish 2\nc\n"), b"1-a\n2:fish 2\n3-c\n");
+        assert_eq!(context(&lines(2, 2), b"fish 1\n"), b"1:fish 1\n");
+        assert_eq!(context(&lines(2, 2), b"fish 1"), b"1:fish 1\n");
+    }
+
+    #[test]
+    fn groups_that_touch_are_one_group() {
+        // The line after the first selected line is the line before the one
+        // before the second.
+        let input = b"fish 1\nb\nc\nfish 4\ne\nf\ng\nh\nfish 9\n";
+        assert_eq!(
+            context(&lines(1, 1), input),
+            b"1:fish 1\n2-b\n3-c\n4:fish 4\n5-e\n--\n8-h\n9:fish 9\n"
+        );
+    }
+
+    #[test]
+    fn line_in_the_context_of_two_selected_lines_is_printed_once() {
+        let input = b"a\nfish 2\nc\nfish 4\ne\n";
+        assert_eq!(
+            context(&lines(2, 2), input),
+            b"1-a\n2:fish 2\n3-c\n4:fish 4\n5-e\n"
+        );
+        assert_eq!(context(&lines(0, 3), input), b"2:fish 2\n3-c\n4:fish 4\n5-e\n");
+        assert_eq!(context(&lines(3, 0), input), b"1-a\n2:fish 2\n3-c\n4:fish 4\n");
+    }
+
+    #[test]
+    fn selected_line_in_the_context_of_another_is_printed_as_selected() {
+        let input = b"fish 1\nfish 2\nc\nd\nfish 5\nfish 6\ng\nh\ni\n";
+        assert_eq!(
+            context(&lines(1, 1), input),
+            b"1:fish 1\n2:fish 2\n3-c\n4-d\n5:fish 5\n6:fish 6\n7-g\n"
+        );
+    }
+
+    #[test]
+    fn after_context_is_counted_from_the_last_selected_line() {
+        let input = b"fish 1\nb\nfish 3\nd\ne\nf\n";
+        assert_eq!(
+            context(&lines(0, 2), input),
+            b"1:fish 1\n2-b\n3:fish 3\n4-d\n5-e\n"
+        );
+    }
+
+    #[test]
+    fn before_context_is_the_lines_just_before_however_many_came_earlier() {
+        let mut input = b"line\n".repeat(500);
+        input.extend_from_slice(b"fish\n");
+        assert_eq!(
+            context(&lines(3, 0), &input),
+            b"498-line\n499-line\n500-line\n501:fish\n"
+        );
+    }
+
+    #[test]
+    fn context_can_be_more_lines_than_the_input_has() {
+        let all = b"1-a\n2-b\n3-c\n4:fish 4\n5-e\n6-f\n7-g\n8:fish 8\n9-i\n10-j\n";
+        assert_eq!(context(&lines(100, 100), TEN), all);
+        assert_eq!(context(&lines(usize::MAX, usize::MAX), TEN), all);
+    }
+
+    #[test]
+    fn context_lines_keep_their_bytes_and_line_endings() {
+        let input = b"\xff a\r\nfish 2\n\n\r\nlast";
+        assert_eq!(
+            context(&lines(1, 3), input),
+            b"1-\xff a\r\n2:fish 2\n3-\n4-\r\n5-last\n"
+        );
+    }
+
+    #[test]
+    fn context_with_invert_is_the_lines_that_match() {
+        let around = |before, after| with_context(Output::Lines, true, before, after);
+        let input = b"fish 1\nfish 2\nc\nfish 4\nfish 5\nfish 6\ng\n";
+        assert_eq!(
+            context(&around(1, 1), input),
+            b"2-fish 2\n3:c\n4-fish 4\n--\n6-fish 6\n7:g\n"
+        );
+    }
+
+    #[test]
+    fn context_changes_nothing_when_no_lines_are_printed() {
+        let found = |output| {
+            let options = with_context(output, false, 2, 2);
+            context_in_chunks(&options, 1024, TEN)
+        };
+        assert_eq!(found(Output::Count), (Found::Selected, b"2\n".to_vec()));
+        assert_eq!(found(Output::FileName), (Found::Selected, b"input.txt\n".to_vec()));
+        assert_eq!(found(Output::Quiet), (Found::Selected, Vec::new()));
+    }
+
+    #[test]
+    fn context_prints_nothing_when_no_line_is_selected() {
+        let found = context_in_chunks(&lines(2, 2), 1024, b"a\nb\nc\n");
+        assert_eq!(found, (Found::Nothing, Vec::new()));
+    }
+
+    #[test]
+    fn line_that_holds_a_nul_is_not_printed_as_context_either() {
+        // The first chunk is `fish 1\nb`, with no NUL in it.
+        let input = b"fish 1\nb\nc\0\nd\ne\n";
+        let found = context_in_chunks(&lines(0, 3), 8, input);
+        assert_eq!(found, (Found::Selected, b"1:fish 1\n2-b\n".to_vec()));
+        let found = context_in_chunks(&skipping_binary(&lines(0, 3)), 8, input);
+        assert_eq!(found, (Found::Selected, b"1:fish 1\n2-b\n".to_vec()));
+    }
+
+    #[test]
+    fn lines_before_a_selected_line_in_binary_input_are_not_printed() {
+        // The first chunk is `a\nb\nc\nd\n`, with no NUL in it.
+        let input = b"a\nb\nc\nd\nfish\0 5\nf\n";
+        let found = context_in_chunks(&lines(2, 0), 8, input);
+        assert_eq!(found, (Found::InBinary, Vec::new()));
+        let found = context_in_chunks(&skipping_binary(&lines(2, 0)), 8, input);
+        assert_eq!(found, (Found::Nothing, Vec::new()));
+
+        let input = b"a\nb\nc\nd\ne\0\nfish 6\ng\n";
+        let found = context_in_chunks(&lines(2, 2), 8, input);
+        assert_eq!(found, (Found::InBinary, Vec::new()));
+    }
+
+    #[test]
+    fn binary_input_has_no_context_lines() {
+        let input = b"a\nfish 2\nc\n\0\n";
+        let found = context_in_chunks(&lines(1, 1), 1024, input);
+        assert_eq!(found, (Found::InBinary, Vec::new()));
+    }
+
+    /// Searches for `fish`, printing only the parts that match, with line
+    /// numbers and the `--` between groups.
+    fn parts(options: Options, input: &[u8]) -> (Found, Vec<u8>) {
+        printed(true, &options, 1024, input)
+    }
+
+    #[test]
+    fn only_matching_prints_each_part_that_matches_on_a_line_of_its_own() {
+        let input = b"one fish, two fish\nbirds\nred fish\n";
+        let found = parts(lines(0, 0), input);
+        assert_eq!(found, (Found::Selected, b"1:fish\n1:fish\n--\n3:fish\n".to_vec()));
+    }
+
+    #[test]
+    fn only_matching_leaves_the_line_ending_out_and_ends_each_part_with_a_newline() {
+        let input = b"a fish\r\nfish\nfish, fish\r\nfish";
+        let found = parts(lines(0, 0), input);
+        assert_eq!(found.1, b"1:fish\n2:fish\n3:fish\n3:fish\n4:fish\n");
+    }
+
+    #[test]
+    fn only_matching_prints_nothing_for_a_line_selected_by_an_empty_match() {
+        let matcher = matching("x*");
+        let printer_options = printer::Options {
+            file_name: false,
+            line_number: true,
+            group_separator: false,
+            only_matching: true,
+        };
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, printer_options);
+        let options = lines(0, 0);
+        let found = search(&b"fish\nxx ax\n\n"[..], &matcher, &options, &mut printer);
+        assert_eq!(found.unwrap(), Found::Selected);
+        assert_eq!(out.into_inner(), b"2:xx\n2:x\n");
+    }
+
+    #[test]
+    fn only_matching_with_invert_prints_nothing_and_still_selects() {
+        let inverted = with_context(Output::Lines, true, 0, 0);
+        let found = parts(inverted, b"one fish\nbirds\n");
+        assert_eq!(found, (Found::Selected, Vec::new()));
+        let inverted = with_context(Output::Lines, true, 0, 0);
+        let found = parts(inverted, b"one fish\nred fish\n");
+        assert_eq!(found, (Found::Nothing, Vec::new()));
+    }
+
+    #[test]
+    fn only_matching_changes_nothing_when_no_lines_are_printed() {
+        let input = b"one fish, two fish\nbirds\n";
+        let found = |output| parts(with_context(output, false, 0, 0), input);
+        assert_eq!(found(Output::Count), (Found::Selected, b"1\n".to_vec()));
+        assert_eq!(found(Output::FileName), (Found::Selected, b"input.txt\n".to_vec()));
+        assert_eq!(found(Output::Quiet), (Found::Selected, Vec::new()));
+    }
+
+    #[test]
+    fn only_matching_with_context_prints_no_context_line_and_keeps_the_separators() {
+        // The groups are the ones that context makes: lines 3 to 5 and 7 to
+        // 10, with `fish` on lines 4, 8 and 9.
+        let input = b"a\nb\nc\nfish 4\ne\nf\ng\nfish 8\nfish 9 fish\nj\nk\n";
+        let found = parts(lines(1, 1), input);
+        assert_eq!(found.1, b"4:fish\n--\n8:fish\n9:fish\n9:fish\n");
+        // Without context every selected line that does not follow on the
+        // last is a group.
+        let found = parts(lines(0, 0), input);
+        assert_eq!(found.1, b"4:fish\n--\n8:fish\n9:fish\n9:fish\n");
+        // Lines 2 to 10 are one group.
+        let found = parts(lines(2, 2), input);
+        assert_eq!(found.1, b"4:fish\n8:fish\n9:fish\n9:fish\n");
+    }
+
+    #[test]
+    fn only_matching_with_invert_and_context_prints_the_parts_of_the_context_lines() {
+        // The selected lines are the ones without `fish`, so the lines
+        // around them are ones with it.
+        let input = b"fish 1\nfish 2 fish\nc\nfish 4\nfish 5\nfish 6\ng\n";
+        let inverted = with_context(Output::Lines, true, 1, 1);
+        let found = parts(inverted, input);
+        assert_eq!(
+            found,
+            (Found::Selected, b"2-fish\n2-fish\n4-fish\n--\n6-fish\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_matching_prints_no_part_of_a_binary_line() {
+        let found = parts(lines(0, 0), b"one fish\nfish \0\n");
+        assert_eq!(found, (Found::InBinary, Vec::new()));
+        // The first chunk is `one fish`, with no NUL in it.
+        let found = printed(true, &lines(0, 1), 8, b"one fish\nfish \0\n");
+        assert_eq!(found, (Found::InBinary, b"1:fish\n".to_vec()));
+    }
+
+    /// Searches for `fish` with a limit, with line numbers and the `--`
+    /// between groups.
+    fn up_to(max: u64, options: Options, input: &[u8]) -> (Found, Vec<u8>) {
+        context_in_chunks(&max_count(max, options), 1024, input)
+    }
+
+    /// The same for input that fails once `input` has been read to its end,
+    /// so that the search has to stop by itself. Read a byte at a time,
+    /// nothing is read ahead of the line the search is at.
+    fn up_to_and_no_further(
+        max: u64,
+        options: Options,
+        input: &[u8],
+    ) -> (Result<Found, Error>, Vec<u8>) {
+        use std::io::Read;
+
+        let matcher = matching("fish");
+        let printer_options = printer::Options {
+            file_name: false,
+            line_number: true,
+            group_separator: true,
+            only_matching: false,
+        };
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, printer_options);
+        printer.begin_file(Path::new("input.txt"));
+        let input = io::BufReader::with_capacity(1, input.chain(FailsLater(true)));
+        let result = search(input, &matcher, &max_count(max, options), &mut printer);
+        (result, out.into_inner())
+    }
+
+    /// `fish` on lines 2, 5, 6 and 9 of ten.
+    const FOUR_FISH: &[u8] = b"a\nfish 2\nc\nd\nfish 5\nfish 6\ng\nh\nfish 9\nj\n";
+
+    #[test]
+    fn max_count_stops_the_search_after_that_many_selected_lines() {
+        let found = up_to(1, lines(0, 0), FOUR_FISH);
+        assert_eq!(found, (Found::Selected, b"2:fish 2\n".to_vec()));
+        let found = up_to(3, lines(0, 0), FOUR_FISH);
+        assert_eq!(found.1, b"2:fish 2\n--\n5:fish 5\n6:fish 6\n");
+    }
+
+    #[test]
+    fn max_count_above_the_number_of_selected_lines_changes_nothing() {
+        let all = b"2:fish 2\n--\n5:fish 5\n6:fish 6\n--\n9:fish 9\n";
+        assert_eq!(up_to(4, lines(0, 0), FOUR_FISH).1, all);
+        assert_eq!(up_to(5, lines(0, 0), FOUR_FISH).1, all);
+        assert_eq!(up_to(u64::MAX, lines(0, 0), FOUR_FISH).1, all);
+        let found = up_to(1, lines(0, 0), b"a\nb\n");
+        assert_eq!(found, (Found::Nothing, Vec::new()));
+    }
+
+    #[test]
+    fn input_is_not_read_past_the_last_line_that_max_count_allows() {
+        // The line after the second `fish` is never asked for.
+        let (result, out) = up_to_and_no_further(2, lines(0, 0), b"a\nfish 2\nc\nfish 4\n");
+        assert_eq!(result.unwrap(), Found::Selected);
+        assert_eq!(out, b"2:fish 2\n--\n4:fish 4\n");
+        // One more selected line, and the input has to be read on.
+        let (result, _) = up_to_and_no_further(3, lines(0, 0), b"a\nfish 2\nc\nfish 4\n");
+        assert!(matches!(result, Err(Error::Read(_))));
+    }
+
+    #[test]
+    fn max_count_caps_the_count() {
+        let count = |max| up_to(max, with_context(Output::Count, false, 0, 0), FOUR_FISH);
+        assert_eq!(count(1), (Found::Selected, b"1\n".to_vec()));
+        assert_eq!(count(3), (Found::Selected, b"3\n".to_vec()));
+        assert_eq!(count(4), (Found::Selected, b"4\n".to_vec()));
+        assert_eq!(count(9), (Found::Selected, b"4\n".to_vec()));
+        // The count is known without the rest of the input.
+        let options = with_context(Output::Count, false, 0, 0);
+        let (result, out) = up_to_and_no_further(1, options, b"fish 1\n");
+        assert_eq!(result.unwrap(), Found::Selected);
+        assert_eq!(out, b"1\n");
+    }
+
+    #[test]
+    fn max_count_of_no_lines_selects_nothing() {
+        let count = with_context(Output::Count, false, 0, 0);
+        let (result, out) = up_to_and_no_further(0, count, b"");
+        assert_eq!(result.unwrap(), Found::Nothing);
+        assert_eq!(out, b"0\n");
+    }
+
+    #[test]
+    fn max_count_with_invert_goes_by_the_lines_that_do_not_match() {
+        let inverted = |output| with_context(output, true, 0, 0);
+        let found = up_to(2, inverted(Output::Lines), FOUR_FISH);
+        assert_eq!(found, (Found::Selected, b"1:a\n--\n3:c\n".to_vec()));
+        let found = up_to(4, inverted(Output::Lines), FOUR_FISH);
+        assert_eq!(found.1, b"1:a\n--\n3:c\n4:d\n--\n7:g\n");
+        let found = up_to(2, inverted(Output::Count), FOUR_FISH);
+        assert_eq!(found, (Found::Selected, b"2\n".to_vec()));
+        let found = up_to(9, inverted(Output::Count), FOUR_FISH);
+        assert_eq!(found, (Found::Selected, b"6\n".to_vec()));
+    }
+
+    #[test]
+    fn lines_after_the_last_selected_line_are_printed_as_context_whatever_they_hold() {
+        // Lines 5 and 6 hold `fish` and are not looked at for it.
+        let found = up_to(1, lines(0, 5), FOUR_FISH);
+        assert_eq!(
+            found,
+            (Found::Selected, b"2:fish 2\n3-c\n4-d\n5-fish 5\n6-fish 6\n7-g\n".to_vec())
+        );
+        let found = up_to(2, lines(0, 2), FOUR_FISH);
+        assert_eq!(found.1, b"2:fish 2\n3-c\n4-d\n5:fish 5\n6-fish 6\n7-g\n");
+        let found = up_to(1, lines(0, 1), FOUR_FISH);
+        assert_eq!(found.1, b"2:fish 2\n3-c\n");
+    }
+
+    #[test]
+    fn lines_after_the_last_selected_line_end_with_the_input() {
+        let found = up_to(4, lines(0, 5), FOUR_FISH);
+        assert_eq!(
+            found.1,
+            b"2:fish 2\n3-c\n4-d\n5:fish 5\n6:fish 6\n7-g\n8-h\n9:fish 9\n10-j\n"
+        );
+        assert_eq!(up_to(1, lines(0, 5), b"fish 1").1, b"1:fish 1\n");
+    }
+
+    #[test]
+    fn input_is_read_as_far_as_the_context_after_the_last_selected_line_and_no_further() {
+        let (result, out) = up_to_and_no_further(1, lines(0, 2), b"fish 1\nb\nc\nd\n");
+        assert_eq!(result.unwrap(), Found::Selected);
+        assert_eq!(out, b"1:fish 1\n2-b\n3-c\n");
+        let (result, _) = up_to_and_no_further(1, lines(0, 3), b"fish 1\nb\nc\n");
+        assert!(matches!(result, Err(Error::Read(_))));
+    }
+
+    #[test]
+    fn input_that_has_ended_is_not_read_again_for_the_context_after_a_selected_line() {
+        /// Input that gives `fish`, then ends, then fails.
+        struct EndsOnce(u8);
+        impl io::Read for EndsOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        buf[..5].copy_from_slice(b"fish\n");
+                        Ok(5)
+                    }
+                    2 => Ok(0),
+                    _ => Err(io::Error::other("read after the end")),
+                }
+            }
+        }
+
+        // The limit is not reached, with lines still to print after the
+        // selected line.
+        let matcher = matching("fish");
+        let mut printer = Printer::new(NoColor::new(Vec::new()), printer::Options {
+            file_name: false,
+            line_number: false,
+            group_separator: true,
+            only_matching: false,
+        });
+        let options = max_count(2, lines(0, 3));
+        let input = io::BufReader::new(EndsOnce(0));
+        let result = search(input, &matcher, &options, &mut printer);
+        assert_eq!(result.unwrap(), Found::Selected);
+    }
+
+    #[test]
+    fn max_count_leaves_the_lines_before_a_selected_line_as_they_are() {
+        let found = up_to(2, lines(2, 0), FOUR_FISH);
+        assert_eq!(found.1, b"1-a\n2:fish 2\n3-c\n4-d\n5:fish 5\n");
+        let found = up_to(2, lines(1, 1), FOUR_FISH);
+        assert_eq!(found.1, b"1-a\n2:fish 2\n3-c\n4-d\n5:fish 5\n6-fish 6\n");
+    }
+
+    #[test]
+    fn max_count_with_invert_and_context_prints_the_lines_after_as_context_too() {
+        let inverted = with_context(Output::Lines, true, 0, 3);
+        let found = up_to(2, inverted, FOUR_FISH);
+        assert_eq!(found.1, b"1:a\n2-fish 2\n3:c\n4-d\n5-fish 5\n6-fish 6\n");
+    }
+
+    #[test]
+    fn max_count_with_only_matching_prints_every_part_of_the_last_selected_line() {
+        let input = b"fish fish\nfish\nfish\n";
+        let found = parts(max_count(1, lines(0, 0)), input);
+        assert_eq!(found, (Found::Selected, b"1:fish\n1:fish\n".to_vec()));
+        // The lines after it are context lines, of which nothing is printed.
+        let found = parts(max_count(1, lines(0, 2)), input);
+        assert_eq!(found.1, b"1:fish\n1:fish\n");
+        // With invert a context line is taken to match, and its parts are
+        // printed.
+        let inverted = with_context(Output::Lines, true, 0, 2);
+        let found = parts(max_count(1, inverted), b"a\nfish fish\nc\n");
+        assert_eq!(found.1, b"2-fish\n2-fish\n");
+    }
+
+    #[test]
+    fn lines_after_the_last_selected_line_end_before_a_line_with_a_nul() {
+        // The first chunk is `fish 1\nb`, with no NUL in it.
+        let input = b"fish 1\nb\nc\0\nd\n";
+        for options in [lines(0, 3), skipping_binary(&lines(0, 3))] {
+            let found = context_in_chunks(&max_count(1, options), 8, input);
+            assert_eq!(found, (Found::Selected, b"1:fish 1\n2-b\n".to_vec()));
+        }
+    }
+
+    #[test]
+    fn max_count_changes_nothing_for_file_name_and_quiet() {
+        let found = |output| up_to(3, with_context(output, false, 0, 2), FOUR_FISH);
+        assert_eq!(found(Output::FileName), (Found::Selected, b"input.txt\n".to_vec()));
+        assert_eq!(found(Output::Quiet), (Found::Selected, Vec::new()));
+    }
+
+    /// Searches for `pattern` with coloured output and line numbers. Gives
+    /// what was printed, with `[` and `]` standing for the start and the
+    /// end of a coloured part of a line and every other colour left out.
+    fn colored(pattern: &str, options: &Options, input: &[u8]) -> String {
+        let matcher = matching(pattern);
+        let printer_options = printer::Options {
+            file_name: false,
+            line_number: true,
+            group_separator: true,
+            only_matching: false,
+        };
+        let mut out = termcolor::Ansi::new(Vec::new());
+        let mut printer = Printer::new(&mut out, printer_options);
+        printer.begin_file(Path::new("input.txt"));
+        search(input, &matcher, options, &mut printer).unwrap();
+        let out = String::from_utf8(out.into_inner()).unwrap();
+        // A part is bold and red, and nothing else is bold.
+        let out = out.replace("\x1b[1m\x1b[31m", "[");
+        let out = out.replace("\x1b[32m", "").replace("\x1b[36m", "");
+        let mut marked = String::new();
+        let mut in_part = false;
+        for piece in out.split_inclusive("\x1b[0m") {
+            let (text, ended) = match piece.strip_suffix("\x1b[0m") {
+                Some(text) => (text, true),
+                None => (piece, false),
+            };
+            in_part |= text.contains('[');
+            marked.push_str(text);
+            if ended && in_part {
+                marked.push(']');
+                in_part = false;
+            }
+        }
+        marked
+    }
+
+    #[test]
+    fn parts_that_match_are_colored_in_a_selected_line() {
+        let input = b"one fish, two fish\nbirds\nred fish\r\n";
+        assert_eq!(
+            colored("fish", &LINES, input),
+            "1:one [fish], two [fish]\n--\n3:red [fish]\r\n"
+        );
+        assert_eq!(
+            colored("^one|fish$|d", &LINES, input),
+            "1:[one] fish, two [fish]\n2:bir[d]s\n3:re[d] [fish]\r\n"
+        );
+    }
+
+    #[test]
+    fn line_selected_by_an_empty_match_has_no_colored_part() {
+        assert_eq!(colored("x*", &LINES, b"fish\nax\n"), "1:fish\n2:a[x]\n");
+        assert_eq!(colored("", &LINES, b"fish\n"), "1:fish\n");
+    }
+
+    #[test]
+    fn with_several_patterns_the_parts_of_all_of_them_are_colored() {
+        let input = b"red fish, blue cat\n";
+        assert_eq!(colored("cat\nfish\nred fish", &LINES, input), "1:[red fish], blue [cat]\n");
+    }
+
+    #[test]
+    fn context_line_has_no_colored_part() {
+        let input = b"a\none fish\nc\n";
+        assert_eq!(colored("fish", &lines(1, 1), input), "1-a\n2:one [fish]\n3-c\n");
+    }
+
+    #[test]
+    fn with_invert_the_parts_are_colored_in_the_context_lines() {
+        let input = b"one fish\nbirds\nred fish\nfrog\nnewt\n";
+        // A selected line is one without `fish`, so it has no part to
+        // colour.
+        assert_eq!(colored("fish", &INVERT, input), "2:birds\n--\n4:frog\n5:newt\n");
+        let around = with_context(Output::Lines, true, 1, 1);
+        assert_eq!(
+            colored("fish", &around, input),
+            "1-one [fish]\n2:birds\n3-red [fish]\n4:frog\n5:newt\n"
+        );
+    }
+
+    #[test]
+    fn line_after_the_last_one_that_max_count_allows_has_no_colored_part() {
+        let input = b"one fish\nred fish\nfrog\n";
+        assert_eq!(
+            colored("fish", &max_count(1, lines(0, 2)), input),
+            "1:one [fish]\n2-red fish\n3-frog\n"
+        );
+    }
+
     #[test]
     fn read_and_write_failures_are_told_apart() {
         struct Failing;
@@ -696,6 +1464,8 @@ mod tests {
         let options = || printer::Options {
             file_name: false,
             line_number: false,
+            group_separator: false,
+            only_matching: false,
         };
 
         let all = [

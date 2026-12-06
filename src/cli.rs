@@ -1,11 +1,12 @@
 //! Command-line arguments, and turning them into the plain option structs the other modules take.
 
 use std::ffi::{OsStr, OsString};
+use std::num::IntErrorKind;
 use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Command, CommandFactory, Parser, ValueEnum};
 
 use crate::{matcher, printer, search, walk};
 
@@ -42,15 +43,66 @@ pub struct Args {
     )]
     paths: Vec<PathBuf>,
 
+    /// Print the NUM lines after each selected line too. A line of `--`
+    /// comes between two groups of lines that are not next to each other
+    #[arg(
+        short = 'A',
+        long,
+        value_name = "NUM",
+        value_parser = context_length,
+        allow_negative_numbers = true
+    )]
+    after_context: Option<usize>,
+
+    /// Print the NUM lines before each selected line too
+    #[arg(
+        short = 'B',
+        long,
+        value_name = "NUM",
+        value_parser = context_length,
+        allow_negative_numbers = true
+    )]
+    before_context: Option<usize>,
+
     /// With `-r`, search the binary files found under a folder too, and
     /// report the ones that match as `binary file matches`. One that is
     /// given as a file is always searched
     #[arg(long)]
     pub binary: bool,
 
+    /// Colour the output: the parts that match, file names, line numbers and
+    /// separators. `auto` colours when standard output is a terminal, and
+    /// not when `NO_COLOR` is set or `TERM` is `dumb`. `--color` alone is
+    /// `auto`
+    // The value needs its `=`, so that `--color PATTERN` leaves the pattern
+    // alone.
+    #[arg(
+        long,
+        visible_alias = "colour",
+        value_name = "WHEN",
+        value_enum,
+        default_value_t = Color::Auto,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "auto"
+    )]
+    color: Color,
+
     /// Print only the number of selected lines in each file
     #[arg(short = 'c', long)]
     pub count: bool,
+
+    /// Print the NUM lines before and the NUM lines after each selected line
+    /// too. `-A` and `-B` win over it, each for its own side. `-NUM` is
+    /// short for it, as in `-2`
+    #[arg(
+        short = 'C',
+        long,
+        value_name = "NUM",
+        value_parser = context_length,
+        allow_negative_numbers = true
+    )]
+    context: Option<usize>,
 
     /// Pattern to search for. Can be given several times, and a line that
     /// matches any of the patterns is selected. Also the way to give a
@@ -94,9 +146,26 @@ pub struct Args {
     #[arg(short = 'l', long)]
     pub files_with_matches: bool,
 
+    /// Stop reading each file after NUM selected lines. The lines that `-A`
+    /// asks for after the last of them are still printed. With a NUM of 0
+    /// nothing is read
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "NUM",
+        value_parser = max_count,
+        allow_negative_numbers = true
+    )]
+    max_count: Option<u64>,
+
     /// Print the line number before each line
     #[arg(short = 'n', long)]
     pub line_number: bool,
+
+    /// Print only the parts of each line that match, each on a line of its
+    /// own. With `-v` the selected lines have none, so nothing is printed
+    #[arg(short = 'o', long)]
+    pub only_matching: bool,
 
     /// Print nothing; only set the exit code
     #[arg(short = 'q', long, visible_alias = "silent")]
@@ -114,16 +183,36 @@ pub struct Args {
     pub invert_match: bool,
 }
 
+/// The values of `--color`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
 impl Args {
     /// Parses the command line. `--help` prints the help and exits here, as
     /// `Parser::parse` does. Wrong usage comes back as a one-line message.
     pub fn from_command_line() -> Result<Args, String> {
-        Args::try_parse().map_err(|err| {
+        Args::try_parse_arguments(std::env::args_os()).map_err(|err| {
             if !err.use_stderr() {
                 err.exit();
             }
             usage_error(&err)
         })
+    }
+
+    /// Parses `arguments`, the first of which is the name of the program.
+    /// This is clap's `try_parse_from` with grep's `-NUM` added, which clap
+    /// has no way to declare.
+    fn try_parse_arguments<I>(arguments: I) -> Result<Args, clap::Error>
+    where
+        I: IntoIterator,
+        I::Item: Into<OsString>,
+    {
+        let arguments = arguments.into_iter().map(Into::into);
+        Args::try_parse_from(spell_out_context(arguments, &Args::command()))
     }
 
     /// The pattern arguments, in the order given: each `-e`, or else the
@@ -166,7 +255,19 @@ impl Args {
             output,
             invert: self.invert_match,
             binary: search::Binary::Report,
+            // As in grep, `-A` and `-B` win over `-C`, in any order.
+            context: search::Context {
+                before: self.before_context.or(self.context).unwrap_or(0),
+                after: self.after_context.or(self.context).unwrap_or(0),
+            },
+            max_count: self.max_count.unwrap_or(u64::MAX),
         }
+    }
+
+    /// Whether no line can be selected, whatever the inputs hold: with
+    /// `-m 0`. As in grep, the run then ends before any input is opened.
+    pub fn selects_nothing(&self) -> bool {
+        self.max_count == Some(0)
     }
 
     /// The options for a file that was not named, but found under a folder.
@@ -192,6 +293,14 @@ impl Args {
         }
     }
 
+    pub fn coloring(&self) -> printer::Coloring {
+        match self.color {
+            Color::Auto => printer::Coloring::Auto,
+            Color::Always => printer::Coloring::Always,
+            Color::Never => printer::Coloring::Never,
+        }
+    }
+
     pub fn printer_options(&self) -> printer::Options {
         printer::Options {
             // As in grep, this goes by how many files were named, not by how
@@ -199,7 +308,118 @@ impl Args {
             // which only the file system can tell from a file.
             file_name: self.files().len() > 1,
             line_number: self.line_number,
+            // As in grep, this goes by whether context was asked for, also
+            // when it was for 0 lines.
+            group_separator: self.after_context.is_some()
+                || self.before_context.is_some()
+                || self.context.is_some(),
+            only_matching: self.only_matching,
         }
+    }
+}
+
+/// Gives the arguments with every `-NUM`, grep's short form of `-C NUM`,
+/// written as `--context=NUM`. Everything else is left as it is.
+///
+/// As in grep, the digits can stand among other short options, as in `-2n`
+/// and `-n2`. Digits in a row are one number, and digits that something
+/// stands between are two, of which the last counts as with any repeated
+/// flag. A `-2` that is the value of an option, as in `-e -2`, or that
+/// comes after `--`, is left alone.
+fn spell_out_context(
+    arguments: impl Iterator<Item = OsString>,
+    command: &Command,
+) -> Vec<OsString> {
+    // The options that take the argument after them as their value, or the
+    // rest of their own. An option whose value has to follow a `=` takes
+    // neither.
+    let mut shorts: Vec<char> = Vec::new();
+    let mut longs: Vec<&str> = Vec::new();
+    for arg in command.get_arguments() {
+        let takes_value = arg.get_action().takes_values() && !arg.is_require_equals_set();
+        if takes_value && !arg.is_positional() {
+            shorts.extend(arg.get_short());
+            shorts.extend(arg.get_all_short_aliases().unwrap_or_default());
+            longs.extend(arg.get_long());
+            longs.extend(arg.get_all_aliases().unwrap_or_default());
+        }
+    }
+
+    let mut spelt_out = Vec::new();
+    let mut is_value = false;
+    let mut options_ended = false;
+    for (index, argument) in arguments.enumerate() {
+        let was_value = std::mem::take(&mut is_value);
+        // An argument that is not valid UTF-8 holds a file name or a
+        // pattern. It is passed on whole, also if digits come before it in
+        // a group of short options.
+        let text = match argument.to_str() {
+            Some(text) if index > 0 && !was_value && !options_ended => text,
+            _ => {
+                spelt_out.push(argument);
+                continue;
+            }
+        };
+        if let Some(long) = text.strip_prefix("--") {
+            options_ended = long.is_empty();
+            is_value = longs.contains(&long);
+            spelt_out.push(argument);
+            continue;
+        }
+        let Some(group) = text.strip_prefix('-') else {
+            spelt_out.push(argument);
+            continue;
+        };
+        // The group without its digits, which are spelt out before it so
+        // that an option at its end is still followed by its value.
+        let mut others = String::new();
+        let mut rest = group;
+        while let Some(option) = rest.chars().next() {
+            if option.is_ascii_digit() {
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                let digits = &rest[..rest.len() - after.len()];
+                spelt_out.push(format!("--context={digits}").into());
+                rest = after;
+            } else if shorts.contains(&option) {
+                // What is left of the group is the value, or else the next
+                // argument is.
+                is_value = rest.len() == option.len_utf8();
+                others.push_str(rest);
+                break;
+            } else {
+                others.push(option);
+                rest = &rest[option.len_utf8()..];
+            }
+        }
+        if others.len() == group.len() {
+            spelt_out.push(argument);
+        } else if !others.is_empty() {
+            spelt_out.push(format!("-{others}").into());
+        }
+    }
+    spelt_out
+}
+
+/// The value of `-m`: a number of lines. As in grep, a number below 0 is no
+/// limit, and so is one too big to hold.
+fn max_count(value: &str) -> Result<u64, String> {
+    match value.parse::<i128>() {
+        Ok(lines) if lines < 0 => Ok(u64::MAX),
+        Ok(lines) => Ok(u64::try_from(lines).unwrap_or(u64::MAX)),
+        Err(err) => match err.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => Ok(u64::MAX),
+            _ => Err("not a number of lines".to_string()),
+        },
+    }
+}
+
+/// The value of `-A`, `-B` or `-C`: a number of lines. As in grep, a number
+/// too big to hold stands for every line there is.
+fn context_length(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(lines) => Ok(lines),
+        Err(err) if *err.kind() == IntErrorKind::PosOverflow => Ok(usize::MAX),
+        Err(_) => Err("not a number of lines".to_string()),
     }
 }
 
@@ -231,7 +451,6 @@ fn problem(err: &clap::Error) -> String {
 mod tests {
     use super::*;
     use crate::search::Output;
-    use clap::CommandFactory;
 
     #[test]
     fn argument_definition_is_valid() {
@@ -522,6 +741,469 @@ mod tests {
         assert_eq!(args.files(), [PathBuf::from("a")]);
     }
 
+    /// The lines of context before and after, and whether groups are
+    /// separated.
+    fn context(flags: &[&str]) -> (usize, usize, bool) {
+        let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+        assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        let context = args.search_options().context;
+        let under_a_folder = args.search_options_under_a_folder().context;
+        assert_eq!(under_a_folder.before, context.before, "{flags:?}");
+        assert_eq!(under_a_folder.after, context.after, "{flags:?}");
+        let group_separator = args.printer_options().group_separator;
+        (context.before, context.after, group_separator)
+    }
+
+    #[test]
+    fn context_is_off_unless_asked_for() {
+        assert_eq!(context(&[]), (0, 0, false));
+        assert_eq!(context(&["-n", "-v"]), (0, 0, false));
+    }
+
+    #[test]
+    fn context_flags_can_be_written_in_every_way_an_option_with_a_value_can() {
+        // (flags, before, after)
+        let cases: &[(&[&str], usize, usize)] = &[
+            (&["-A", "2"], 0, 2),
+            (&["-A2"], 0, 2),
+            (&["--after-context", "2"], 0, 2),
+            (&["--after-context=2"], 0, 2),
+            (&["-B", "3"], 3, 0),
+            (&["-B3"], 3, 0),
+            (&["--before-context", "3"], 3, 0),
+            (&["--before-context=3"], 3, 0),
+            (&["-C", "4"], 4, 4),
+            (&["-C4"], 4, 4),
+            (&["--context", "4"], 4, 4),
+            (&["--context=4"], 4, 4),
+            (&["-nA2"], 0, 2),
+            (&["-A", "2", "-B", "3"], 3, 2),
+            (&["-A", "+2"], 0, 2),
+            (&["-B", "010"], 10, 0),
+        ];
+        for &(flags, before, after) in cases {
+            assert_eq!(context(flags), (before, after, true), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn after_and_before_context_win_over_context_in_any_order() {
+        // (flags, before, after)
+        let cases: &[(&[&str], usize, usize)] = &[
+            (&["-C", "2", "-A", "5"], 2, 5),
+            (&["-A", "5", "-C", "2"], 2, 5),
+            (&["-C", "2", "-B", "5"], 5, 2),
+            (&["-B", "5", "-C", "2"], 5, 2),
+            (&["-C", "2", "-A", "0"], 2, 0),
+            (&["-B", "0", "-C", "2"], 0, 2),
+            (&["-A", "1", "-C", "2", "-B", "3"], 3, 1),
+        ];
+        for &(flags, before, after) in cases {
+            assert_eq!(context(flags), (before, after, true), "{flags:?}");
+        }
+    }
+
+    /// The arguments after `-NUM` has been spelt out in them.
+    fn spelt_out(arguments: &[&str]) -> Vec<String> {
+        let arguments = ["minigrep"].iter().chain(arguments).map(OsString::from);
+        let spelt_out = spell_out_context(arguments, &Args::command());
+        assert_eq!(spelt_out[0], "minigrep");
+        let as_text = |argument: &OsString| argument.to_str().unwrap().to_string();
+        spelt_out[1..].iter().map(as_text).collect()
+    }
+
+    #[test]
+    fn digits_among_the_short_options_are_spelt_out_as_context() {
+        // (arguments, spelt out)
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-2", "foo"], &["--context=2", "foo"]),
+            (&["-12", "foo"], &["--context=12", "foo"]),
+            (&["-0", "foo"], &["--context=0", "foo"]),
+            (&["-002", "foo"], &["--context=002", "foo"]),
+            (&["foo", "a.txt", "-3"], &["foo", "a.txt", "--context=3"]),
+            // Among other short options, before them and after.
+            (&["-2n", "foo"], &["--context=2", "-n", "foo"]),
+            (&["-n2", "foo"], &["--context=2", "-n", "foo"]),
+            (&["-i2nv", "foo"], &["--context=2", "-inv", "foo"]),
+            // Digits that something stands between are two numbers.
+            (&["-1n2", "foo"], &["--context=1", "--context=2", "-n", "foo"]),
+            (&["-1", "-2", "foo"], &["--context=1", "--context=2", "foo"]),
+            // An option that takes a value keeps it right behind it.
+            (&["-2e", "foo"], &["--context=2", "-e", "foo"]),
+            (&["-2efoo"], &["--context=2", "-efoo"]),
+            (&["-2ne", "-3", "a.txt"], &["--context=2", "-ne", "-3", "a.txt"]),
+            (&["-1m1", "foo"], &["--context=1", "-m1", "foo"]),
+            (&["-2C3", "foo"], &["--context=2", "-C3", "foo"]),
+        ];
+        for &(arguments, expected) in cases {
+            assert_eq!(spelt_out(arguments), expected, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn digits_that_are_a_value_or_come_after_two_dashes_are_left_alone() {
+        let cases: [&[&str]; 22] = [
+            &["foo", "a.txt"],
+            &["-n", "foo", "-"],
+            &["-e", "-2", "a.txt"],
+            &["-e2", "a.txt"],
+            &["-ne", "-2"],
+            &["--regexp", "-2", "a.txt"],
+            &["--regexp=-2", "a.txt"],
+            &["-A", "2", "foo"],
+            &["-A2", "foo"],
+            &["-nA2", "foo"],
+            &["-A", "-2", "foo"],
+            &["-B", "-2", "-C", "-3", "foo"],
+            &["--after-context", "-2", "foo"],
+            &["--context", "-2", "foo"],
+            &["--context=2", "foo"],
+            &["-m", "-1", "foo"],
+            &["-m11", "foo"],
+            &["--max-count", "-1", "foo"],
+            &["--include", "-2", "--exclude", "-3", "foo"],
+            &["--", "-2", "a.txt"],
+            &["foo", "--", "-2", "-3n"],
+            &["--color=always", "foo", "2", "a-2"],
+        ];
+        for arguments in cases {
+            assert_eq!(spelt_out(arguments), arguments, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn digits_after_an_option_with_no_value_of_its_own_are_spelt_out() {
+        // `--color` takes a value only after `=`, and the others none.
+        assert_eq!(spelt_out(&["--color", "-2", "foo"]), ["--color", "--context=2", "foo"]);
+        assert_eq!(spelt_out(&["--hidden", "-2", "foo"]), ["--hidden", "--context=2", "foo"]);
+        assert_eq!(spelt_out(&["-n", "-2", "foo"]), ["-n", "--context=2", "foo"]);
+        // The value of an option is one argument, and the next is looked at
+        // again.
+        assert_eq!(spelt_out(&["-e", "-2", "-3"]), ["-e", "-2", "--context=3"]);
+        assert_eq!(spelt_out(&["-m", "1", "-3"]), ["-m", "1", "--context=3"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn argument_that_is_not_utf8_is_left_alone() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let arguments = [
+            OsString::from("minigrep"),
+            OsString::from("-F2"),
+            OsString::from_vec(b"-2e\xff".to_vec()),
+            OsString::from_vec(b"\xff-2".to_vec()),
+        ];
+        let spelt_out = spell_out_context(arguments.iter().cloned(), &Args::command());
+        let expected = [
+            arguments[0].clone(),
+            OsString::from("--context=2"),
+            OsString::from("-F"),
+            arguments[2].clone(),
+            arguments[3].clone(),
+        ];
+        assert_eq!(spelt_out, expected);
+    }
+
+    /// The lines of context before and after, with `-NUM` taken in.
+    fn context_with_shorthand(arguments: &[&str]) -> (usize, usize) {
+        let args = Args::try_parse_arguments(["minigrep"].iter().chain(arguments)).unwrap();
+        let context = args.search_options().context;
+        assert!(args.printer_options().group_separator, "{arguments:?}");
+        (context.before, context.after)
+    }
+
+    #[test]
+    fn a_number_as_a_short_option_is_context() {
+        // (arguments, before, after)
+        let cases: &[(&[&str], usize, usize)] = &[
+            (&["-2", "foo", "a.txt"], 2, 2),
+            (&["-12", "foo", "a.txt"], 12, 12),
+            (&["-0", "foo", "a.txt"], 0, 0),
+            (&["-002", "foo", "a.txt"], 2, 2),
+            (&["foo", "-2", "a.txt"], 2, 2),
+            (&["foo", "a.txt", "-2"], 2, 2),
+            (&["-e", "foo", "-2", "a.txt"], 2, 2),
+            (&["-2n", "foo", "a.txt"], 2, 2),
+            (&["-n2", "foo", "a.txt"], 2, 2),
+            // The last one counts, as with `-C`, whichever of the two it is.
+            (&["-1n2", "foo", "a.txt"], 2, 2),
+            (&["-1", "-2", "foo", "a.txt"], 2, 2),
+            (&["-C", "3", "-2", "foo", "a.txt"], 2, 2),
+            (&["-2", "-C", "3", "foo", "a.txt"], 3, 3),
+            (&["--context=1", "-3", "foo", "a.txt"], 3, 3),
+            // `-A` and `-B` win over it in any order, as over `-C`.
+            (&["-2", "-A", "0", "foo", "a.txt"], 2, 0),
+            (&["-A", "0", "-2", "foo", "a.txt"], 2, 0),
+            (&["-B", "5", "-2", "foo", "a.txt"], 5, 2),
+            // Too big to hold, it is every line there is, as with `-C`.
+            (&["-99999999999999999999999999", "foo", "a.txt"], usize::MAX, usize::MAX),
+        ];
+        for &(arguments, before, after) in cases {
+            assert_eq!(context_with_shorthand(arguments), (before, after), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_as_a_short_option_leaves_the_other_arguments_as_they_are() {
+        let args = Args::try_parse_arguments(["minigrep", "-2n", "foo", "a.txt", "b.txt"]).unwrap();
+        assert_eq!(args.patterns(), ["foo"]);
+        assert_eq!(args.files(), ["a.txt", "b.txt"].map(PathBuf::from));
+        assert!(args.line_number);
+
+        let args = Args::try_parse_arguments(["minigrep", "-1m3", "foo"]).unwrap();
+        assert_eq!(args.search_options().max_count, 3);
+        assert_eq!(args.search_options().context.before, 1);
+
+        let args = Args::try_parse_arguments(["minigrep", "-2efoo", "-3e", "bar", "a.txt"]);
+        let args = args.unwrap();
+        assert_eq!(args.patterns(), ["foo", "bar"]);
+        assert_eq!(args.files(), [PathBuf::from("a.txt")]);
+        assert_eq!(args.search_options().context.after, 3);
+    }
+
+    #[test]
+    fn a_number_that_is_a_pattern_or_a_file_is_not_context() {
+        // (arguments, patterns, files)
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["-e", "-2", "a.txt"], &["-2"], &["a.txt"]),
+            (&["--regexp", "-2", "a.txt"], &["-2"], &["a.txt"]),
+            (&["--", "-2", "a.txt"], &["-2"], &["a.txt"]),
+            (&["foo", "--", "-2"], &["foo"], &["-2"]),
+            (&["-e2", "a.txt"], &["2"], &["a.txt"]),
+            (&["2", "a.txt"], &["2"], &["a.txt"]),
+        ];
+        for &(arguments, patterns, files) in cases {
+            let args = Args::try_parse_arguments(["minigrep"].iter().chain(arguments)).unwrap();
+            assert_eq!(args.patterns(), patterns, "{arguments:?}");
+            let files: Vec<&Path> = files.iter().map(Path::new).collect();
+            assert_eq!(args.files(), files, "{arguments:?}");
+            assert!(!args.printer_options().group_separator, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_below_0_is_still_no_value_for_a_context_flag() {
+        let err = Args::try_parse_arguments(["minigrep", "-A", "-2", "foo"]).unwrap_err();
+        assert_eq!(
+            usage_error(&err),
+            "invalid value '-2' for '--after-context <NUM>': not a number of lines; \
+             try 'minigrep --help'"
+        );
+        // With the number as context, the pattern is what is missing.
+        let err = Args::try_parse_arguments(["minigrep", "-2"]).unwrap_err();
+        assert_eq!(usage_error(&err), "missing argument <PATTERN>; try 'minigrep --help'");
+    }
+
+    #[test]
+    fn context_of_no_lines_still_separates_the_groups() {
+        for flags in [&["-A", "0"][..], &["-B", "0"], &["-C", "0"]] {
+            assert_eq!(context(flags), (0, 0, true), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_of_a_repeated_context_flag_counts() {
+        assert_eq!(context(&["-A", "1", "-A", "3"]), (0, 3, true));
+        assert_eq!(context(&["-B", "3", "-B", "1"]), (1, 0, true));
+        assert_eq!(context(&["-C", "3", "-C", "1"]), (1, 1, true));
+    }
+
+    #[test]
+    fn context_too_big_to_hold_is_every_line_there_is() {
+        let huge = "99999999999999999999999999";
+        assert_eq!(context(&["-A", huge]), (0, usize::MAX, true));
+        assert_eq!(context(&["-C", huge]), (usize::MAX, usize::MAX, true));
+    }
+
+    #[test]
+    fn context_that_is_not_a_number_of_lines_is_wrong_usage() {
+        // (arguments, flag as the message has it, value)
+        let cases: &[(&[&str], &str, &str)] = &[
+            (&["-A", "x"], "--after-context", "x"),
+            (&["-B", "1x"], "--before-context", "1x"),
+            (&["-C", ""], "--context", ""),
+            (&["-A", "-1"], "--after-context", "-1"),
+            (&["--context=-3"], "--context", "-3"),
+            (&["-B", "1.5"], "--before-context", "1.5"),
+            (&["-C", " 1"], "--context", " 1"),
+            (&["-A", "0x1"], "--after-context", "0x1"),
+            // The pattern is taken as the value.
+            (&["-A"], "--after-context", "foo"),
+        ];
+        for &(flags, flag, value) in cases {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let err = Args::try_parse_from(argv).unwrap_err();
+            assert!(err.use_stderr(), "{flags:?}");
+            let problem =
+                format!("invalid value '{value}' for '{flag} <NUM>': not a number of lines");
+            assert_eq!(
+                usage_error(&err),
+                format!("{problem}; try 'minigrep --help'"),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_matching_reaches_the_printer_options() {
+        let args = Args::try_parse_from(["minigrep", "foo", "a.txt"]).unwrap();
+        assert!(!args.printer_options().only_matching);
+        for flags in [&["-o"][..], &["--only-matching"], &["-on"], &["-vo"], &["-o", "-o"]] {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(args.printer_options().only_matching, "{flags:?}");
+            assert!(matches!(args.search_options().output, Output::Lines), "{flags:?}");
+            assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+            assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn only_matching_leaves_the_context_flags_as_they_are() {
+        assert_eq!(context(&["-o"]), (0, 0, false));
+        assert_eq!(context(&["-o", "-C", "2"]), (2, 2, true));
+        assert_eq!(context(&["-A", "1", "-o"]), (0, 1, true));
+    }
+
+    /// The limit that `-m` sets on the selected lines of an input.
+    fn max_count_of(flags: &[&str]) -> u64 {
+        let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+        assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        let max_count = args.search_options().max_count;
+        let under_a_folder = args.search_options_under_a_folder().max_count;
+        assert_eq!(under_a_folder, max_count, "{flags:?}");
+        assert_eq!(args.selects_nothing(), max_count == 0, "{flags:?}");
+        max_count
+    }
+
+    #[test]
+    fn max_count_is_no_limit_unless_asked_for() {
+        assert_eq!(max_count_of(&[]), u64::MAX);
+        assert_eq!(max_count_of(&["-c", "-A", "2"]), u64::MAX);
+    }
+
+    #[test]
+    fn max_count_can_be_written_in_every_way_an_option_with_a_value_can() {
+        let cases: [&[&str]; 8] = [
+            &["-m", "3"],
+            &["-m3"],
+            &["--max-count", "3"],
+            &["--max-count=3"],
+            &["-cm", "3"],
+            &["-m", "+3"],
+            &["-m", "03"],
+            &["-m", "1", "-m", "3"],
+        ];
+        for flags in cases {
+            assert_eq!(max_count_of(flags), 3, "{flags:?}");
+        }
+        assert_eq!(max_count_of(&["-m", "0"]), 0);
+        assert_eq!(max_count_of(&["-m", "-0"]), 0);
+        assert_eq!(max_count_of(&["-m", "18446744073709551615"]), u64::MAX);
+    }
+
+    #[test]
+    fn max_count_below_0_or_too_big_to_hold_is_no_limit() {
+        let cases = [
+            "-1",
+            "-2",
+            "-99999999999999999999999999999999999999999999",
+            "18446744073709551616",
+            "99999999999999999999999999999999999999999999",
+        ];
+        for value in cases {
+            assert_eq!(max_count_of(&["-m", value]), u64::MAX, "{value}");
+            assert_eq!(max_count_of(&[&format!("--max-count={value}")]), u64::MAX, "{value}");
+        }
+        // The last one counts.
+        assert_eq!(max_count_of(&["-m", "0", "-m", "-1"]), u64::MAX);
+        assert_eq!(max_count_of(&["-m", "-1", "-m", "0"]), 0);
+    }
+
+    #[test]
+    fn max_count_that_is_not_a_number_of_lines_is_wrong_usage() {
+        for value in ["x", "1x", "", "1.5", " 1", "0x1", "1-"] {
+            let argv = ["minigrep", "-m", value, "foo", "a.txt"];
+            let err = Args::try_parse_from(argv).unwrap_err();
+            assert!(err.use_stderr(), "{value}");
+            let problem =
+                format!("invalid value '{value}' for '--max-count <NUM>': not a number of lines");
+            assert_eq!(
+                usage_error(&err),
+                format!("{problem}; try 'minigrep --help'"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_is_auto_unless_asked_for_otherwise() {
+        use crate::printer::Coloring;
+
+        // (flags, coloring)
+        let cases: &[(&[&str], Coloring)] = &[
+            (&[], Coloring::Auto),
+            (&["-n"], Coloring::Auto),
+            (&["--color"], Coloring::Auto),
+            (&["--color=auto"], Coloring::Auto),
+            (&["--color=always"], Coloring::Always),
+            (&["--color=never"], Coloring::Never),
+            (&["--colour=always"], Coloring::Always),
+            (&["--colour"], Coloring::Auto),
+            // The last one counts.
+            (&["--color=always", "--color=never"], Coloring::Never),
+            (&["--color=never", "--colour=always"], Coloring::Always),
+            (&["--color=always", "--color"], Coloring::Auto),
+        ];
+        for &(flags, coloring) in cases {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert_eq!(args.coloring(), coloring, "{flags:?}");
+            assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+            assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn color_takes_its_value_only_after_an_equals_sign() {
+        use crate::printer::Coloring;
+
+        // The word after `--color` is the pattern, also when it is one of
+        // the values.
+        let args = Args::try_parse_from(["minigrep", "--color", "always", "a.txt"]).unwrap();
+        assert_eq!(args.coloring(), Coloring::Auto);
+        assert_eq!(args.patterns(), ["always"]);
+        assert_eq!(args.files(), [PathBuf::from("a.txt")]);
+    }
+
+    #[test]
+    fn color_that_is_not_one_of_the_three_is_wrong_usage() {
+        for value in ["sometimes", "ALWAYS", "yes"] {
+            let flag = format!("--color={value}");
+            let err = Args::try_parse_from(["minigrep", &flag, "foo", "a.txt"]).unwrap_err();
+            assert!(err.use_stderr(), "{value}");
+            assert_eq!(
+                usage_error(&err),
+                format!(
+                    "invalid value '{value}' for '--color[=<WHEN>]' \
+                     [possible values: auto, always, never]; try 'minigrep --help'"
+                ),
+                "{value}"
+            );
+        }
+        let err = Args::try_parse_from(["minigrep", "--color=", "foo", "a.txt"]).unwrap_err();
+        assert_eq!(
+            usage_error(&err),
+            "a value is required for '--color[=<WHEN>]' but none was supplied \
+             [possible values: auto, always, never]; try 'minigrep --help'"
+        );
+    }
+
     #[test]
     fn files_with_matches_reaches_the_search_options() {
         for flag in ["-l", "--files-with-matches"] {
@@ -563,8 +1245,8 @@ mod tests {
     #[test]
     fn a_repeated_flag_is_accepted() {
         let flags = [
-            "-i", "-n", "-c", "-v", "-l", "-q", "-F", "-r", "-i", "-nn", "-cc", "-vv", "-ll",
-            "-qq", "-FF", "-rr",
+            "-i", "-n", "-c", "-v", "-l", "-q", "-F", "-r", "-o", "-i", "-nn", "-cc", "-vv",
+            "-ll", "-qq", "-FF", "-rr", "-oo",
         ];
         let argv = ["minigrep"].iter().chain(&flags).chain(&["foo", "a.txt"]);
         let args = Args::try_parse_from(argv).unwrap();
@@ -576,6 +1258,7 @@ mod tests {
         assert!(args.line_number);
         assert!(args.fixed_strings);
         assert!(args.recursive);
+        assert!(args.only_matching);
     }
 
     #[test]
@@ -595,6 +1278,10 @@ mod tests {
             (
                 &["--include", "foo", "a.txt", "--exclude"],
                 "a value is required for '--exclude <GLOB>' but none was supplied",
+            ),
+            (
+                &["foo", "a.txt", "-C"],
+                "a value is required for '--context <NUM>' but none was supplied",
             ),
             (
                 &["--ignore-cas", "foo", "a.txt"],

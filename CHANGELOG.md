@@ -4,6 +4,225 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### `-NUM` for context (2026-12-06)
+
+An item of stage 5 of `FEATURES.md` that was left open when the context
+flags went in.
+
+#### Added
+
+- `-NUM` is short for `-C NUM`, as in grep: `minigrep -2 fish pond.txt`
+  prints the two lines before and after each selected line. Before, it was
+  wrong usage.
+- It is `-C` in everything. `-A` and `-B` win over it, each for its own
+  side, and of `-2` and `-C 3` the one that comes last counts.
+- The digits can stand among other short options, as in `-2n` and `-n2`.
+  Digits in a row are one number, so `-12` is twelve lines. Digits that
+  something stands between are two, and the last counts.
+- A `-2` that is the value of an option is that value: `-e -2` searches for
+  `-2`, and `-A -2` is still wrong usage. After `--` it is the pattern or
+  a file, as in `minigrep -- -2 a.txt`.
+- Unit tests in `cli.rs` and end-to-end tests in `context.rs`.
+
+#### Changed
+
+- `cli.rs` writes each `-NUM` out as `--context=NUM` before clap parses
+  the arguments, since clap cannot declare such an option. It asks clap's
+  description of the command line which options take a value.
+- `--help` names `-NUM` under `-C`.
+- `FEATURES.md` has every item of stage 5 that works ticked, with `-o` and
+  `-m` added to the stage. It lists what the stage leaves open: `--heading`,
+  standard input left at the right line after `-m`, the longest match of
+  an alternation for `-o` and colour, `--group-separator` and
+  `--no-group-separator`, `-NUM` in an argument that is not valid UTF-8, an
+  empty `NO_COLOR`, `GREP_COLORS`, and a test of colour on a terminal.
+
+### Colour (2026-12-06)
+
+The colour items of stage 5 of `FEATURES.md`.
+
+#### Added
+
+- The output is coloured when it goes to a terminal, with grep's colours:
+  the parts of a line that match in bold red, file names in magenta, line
+  numbers in green, and in cyan the `:` or `-` after them and the `--`
+  between groups. Output to a pipe or a file is not coloured.
+- `--color=WHEN` says when to colour: `auto`, which is the default and
+  what `--color` alone means, `always` or `never`. `--colour` is the same
+  flag. `minigrep --color=always fish pond.txt | less -R` keeps the colours
+  through a pipe.
+- With `auto`, a terminal is not coloured when `NO_COLOR` is set, to
+  anything, or when `TERM` is `dumb` or not set. `always` colours whatever
+  the environment says.
+- A context line has its prefix coloured and its text not, since it does
+  not match.
+- With `-v` the selected lines do not match, so their text has no colour.
+  With `-v` and context, the parts that match are coloured on the context
+  lines. This is what grep does.
+- With `-o` each part is printed in bold red after a coloured prefix.
+- With `-c` and `-l` the file name is coloured. A count and a message on
+  stderr never are.
+- A `--color` value that is not one of the three is wrong usage, with exit
+  code 2:
+  `minigrep: invalid value 'sometimes' for '--color[=<WHEN>]' [possible values: auto, always, never]; try 'minigrep --help'`.
+- A `Colour` section in `DESIGN.md`: when the output is coloured, what
+  each piece is coloured with, the rule for context lines, `-v` and `-o`,
+  and where minigrep differs from grep. grep colours nothing without
+  `--color`, writes other escapes for the same colours, knows no
+  `NO_COLOR`, and reads `GREP_COLORS`, which minigrep does not.
+- End-to-end tests in the new `tests/cli/color.rs`, and unit tests with
+  the exact escapes in `printer.rs`, for which lines get coloured parts in
+  `search.rs` and for the flag in `cli.rs`.
+
+#### Changed
+
+- `-o` is now an option of the printer, not of the search. The printer
+  says whether it wants the parts of a line that match, for `-o` or to
+  colour them, and `search.rs` finds them only then. With colour off and no
+  `-o` a line is searched once, as before.
+- `printer.rs` takes the parts with each line, in `selected` and `context`.
+  It makes the printer for standard output, on `termcolor`'s buffered
+  writer, and `main.rs` no longer names `termcolor`.
+- `--help` lists `--color`.
+
+### A limit on the selected lines (2026-12-06)
+
+`-m`, which was not in the plan. It is listed under stage 5 of
+`FEATURES.md`.
+
+#### Added
+
+- `-m NUM` / `--max-count NUM` stops reading an input once NUM of its lines
+  have been selected: `minigrep -m 2 -n fish pond.txt` prints `3:one fish`
+  and `8:two fish` and does not read on. Each file, each file under a
+  folder and standard input has a limit of its own.
+- With `-A` or `-C`, the lines after the last selected line are still
+  printed, and the input is read as far as the last of them. As in grep
+  they are context lines whatever is on them: a line that matches is
+  printed with `-`, as in `9-red fish`, and does not start the count of
+  lines after it again.
+- With `-c` the count is of the lines selected up to the limit, so it is
+  never above NUM.
+- With `-v` the search stops after NUM lines that do not match, and `-c`
+  counts those.
+- With `-o` every part of the last selected line is printed. `-l` and `-q`
+  are not changed by a NUM of 1 or more.
+- As in grep, `-m 0` ends the run at once with exit code 1, before any
+  input is opened: nothing is printed, also no count with `-c`, and a file
+  that does not exist is not reported. A pattern or glob that cannot be
+  used is still reported, where grep says nothing.
+- A NUM below 0 is no limit, as grep's manual has it, so `-m -1` takes back
+  an `-m` given earlier. So is a NUM too big to hold. A NUM that is not a
+  whole number is wrong usage, with exit code 2:
+  `minigrep: invalid value 'x' for '--max-count <NUM>': not a number of lines; try 'minigrep --help'`.
+- An `A limit on the selected lines` section in `DESIGN.md`, with the lines
+  after the last selected line, the special values of NUM and where
+  minigrep differs from grep.
+- Unit tests in `search.rs` and `cli.rs`, and end-to-end tests in
+  `flags.rs` and `context.rs`.
+
+#### Changed
+
+- `search()` in `search.rs` takes the limit as an option, and stops reading
+  when it is reached.
+- `--help` lists `-m`.
+
+### Only the matching parts (2026-12-06)
+
+`-o`, which was not in the plan. It is listed under stage 5 of
+`FEATURES.md`.
+
+#### Added
+
+- `-o` / `--only-matching` prints only the parts of each line that match,
+  each on a line of its own: `minigrep -o '[a-z]+ fish'` prints `one fish`
+  and `two fish` for the line `one fish, two fish`.
+- Each part has the file name and line number its line would have, as in
+  `a.txt:1:one fish` and `a.txt:1:two fish`.
+- The parts of a line are found from left to right and do not overlap. A
+  part is never empty: a line that matches without any text, as every line
+  does for `x*` or the empty pattern, is selected and prints nothing.
+- A part is printed with the bytes it has in the file, followed by `\n`,
+  also when its line ends in `\r\n`.
+- With several patterns the part that starts first on the line is printed,
+  and of the parts that start at the same place the longest, as in grep:
+  `-e fish -e 'red fish'` prints `red fish`, in either order.
+- `-i` and `-F` work with `-o`. With `-c`, `-l` and `-q` it changes nothing,
+  and the exit code is as without it. No part of a binary line is printed.
+- With `-v`, `-o` prints nothing, since a selected line is one that does not
+  match. The exit code still goes by the selected lines. This is what grep
+  does.
+- With `-A`, `-B` or `-C`, `-o` prints nothing of the context lines, which
+  do not match, and keeps the `--` between groups where it would be without
+  `-o`. With `-v` and context together, the parts that match of the context
+  lines are printed, with `-` in the prefix. This is what grep 3.11 does,
+  though its manual says the context flags have no effect with `-o`.
+- An `Only the matching parts` section in `DESIGN.md`, with the one rule
+  for `-v` and context, and where a part differs from grep's: within one
+  pattern an alternation gives the first branch that matches, so `a|ab`
+  prints `a` of `ab`, where grep prints `ab`.
+- Unit tests for the parts of a line in `matcher.rs`, and for `-o` in
+  `search.rs`, `printer.rs` and `cli.rs`. End-to-end tests in `flags.rs`,
+  `context.rs` and `bytes.rs`.
+
+#### Changed
+
+- The `Matcher` in `matcher.rs` can say which parts of a line match, not
+  only whether it does.
+- `printer.rs` can write the parts of a line. A line with no parts still
+  counts as a line for where the `--` goes.
+- `--help` lists `-o`.
+
+### Context lines (2026-12-06)
+
+The context flags of stage 5 of `FEATURES.md`.
+
+#### Added
+
+- `-A NUM` / `--after-context NUM` prints the NUM lines after each selected
+  line with it, `-B NUM` / `--before-context NUM` the NUM lines before it,
+  and `-C NUM` / `--context NUM` both. The output is grep's:
+  `minigrep -n -C 1 fish pond.txt` prints `2-mud`, `3:one fish`, `4-frog`.
+- A line printed for being near a selected line has `-` where a selected
+  line has `:`, after the file name and after the line number, as in
+  `pond.txt-2-mud` next to `pond.txt:3:one fish`. It is printed with the
+  bytes it has in the file, like a selected line.
+- A line of `--` comes between two groups of lines that are not next to each
+  other in the file. Groups that touch or overlap are printed as one, with
+  each line once and no `--`. A selected line in the context of another is
+  printed as a selected line.
+- `--` also comes between the groups of two files, as in grep, and never
+  before the first group or after the last.
+- Context ends at the start and the end of a file. With `-v` the context
+  lines are the ones that match. The flags work on standard input and under
+  a folder with `-r`, and change nothing with `-c`, `-l` and `-q`.
+- `-A` and `-B` win over `-C`, each for its own side and in any order, as in
+  grep: `-C 2 -A 0` prints two lines before and none after.
+- As in grep, a context of 0 lines, as in `-A 0`, prints `--` wherever lines
+  were left out between two selected lines.
+- A NUM that is not a whole number is wrong usage, with exit code 2:
+  `minigrep: invalid value 'x' for '--after-context <NUM>': not a number of lines; try 'minigrep --help'`.
+  A NUM too big to hold stands for every line there is, as in grep.
+- No line of a binary file is printed as context. In a file that turns
+  binary after its first chunk, context ends before the first line with a
+  NUL, and the lines before a selected line in the binary part are not
+  printed.
+- A `Context lines` section in `DESIGN.md`: what a group is, the flags,
+  binary input, where minigrep differs from grep, and how the work is split
+  between `search.rs` and `printer.rs`.
+- End-to-end tests in the new `tests/cli/context.rs`, and unit tests for the
+  context cases in `search.rs`, for the prefixes and the `--` in
+  `printer.rs` and for the flags in `cli.rs`.
+
+#### Changed
+
+- `search.rs` holds on to the last NUM lines it has not printed when `-B`
+  or `-C` is given, and tells the printer of each line whether it is
+  selected or context. With none of the flags nothing is held.
+- `printer.rs` writes the `--`. It goes by the number of the line it wrote
+  last, so it has to be handed the lines of a file in order.
+- `--help` lists the three flags.
+
 ### Searching folders (2026-12-06)
 
 Stage 4 of `FEATURES.md`, with the file-name globs brought forward from

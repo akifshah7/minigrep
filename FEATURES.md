@@ -166,18 +166,84 @@ grep has one.
 
 ## 5. Context and colour
 
-- [ ] `-A N` prints N lines after each match
-- [ ] `-B N` prints N lines before each match
-- [ ] `-C N` prints N lines before and after each match
-- [ ] Overlapping and adjacent context is printed once, and `--` separates
+- [x] `-A N` prints N lines after each match
+- [x] `-B N` prints N lines before each match
+- [x] `-C N` prints N lines before and after each match
+- [x] Overlapping and adjacent context is printed once, and `--` separates
       groups that are not adjacent
-- [ ] Context lines use `-` where matching lines use `:` after the file name
+- [x] `--` also separates the groups of two files, as in grep
+- [x] Context lines use `-` where matching lines use `:` after the file name
       and line number
-- [ ] The matched text is highlighted, and file names and line numbers are
+- [x] `-A` and `-B` win over `-C`, each for its own side and in any order,
+      as in grep
+- [x] A context of 0 lines prints `--` wherever lines were left out between
+      two matches, as in grep
+- [x] With `-v` the context lines are the ones that match, and with `-c`,
+      `-l` and `-q` the context flags change nothing
+- [x] A context length that is not a whole number is wrong usage, with exit
+      code 2. One too big to hold stands for every line, as in grep
+- [x] No line of a binary file is printed as context. In a file that turns
+      binary after its first chunk, context ends before the first line with
+      a NUL
+- [x] `-NUM` is short for `-C NUM`, as in grep (`grep -2 fish`), also among
+      other short options as in `-2n`. A `-2` that is the value of an
+      option, or comes after `--`, is not context
+- [x] `-o` prints only the parts of each line that match, each on a line of
+      its own with the file name and line number of its line
+- [x] The parts are found from left to right, do not overlap and are never
+      empty. A line that matches without any text prints nothing
+- [x] With several patterns the part that starts first is printed, and of
+      the ones that start together the longest, as in grep
+- [x] `-o` with `-v` prints nothing, and the exit code goes by the lines
+      that do not match, as in grep
+- [x] `-o` with `-A`, `-B` or `-C` prints no context line and keeps the `--`
+      between groups, as in grep. With `-v` as well, the parts that match of
+      the context lines are printed
+- [x] `-o` changes nothing with `-c`, `-l` and `-q`
+- [x] `-m NUM` stops reading each input after NUM selected lines
+- [x] With `-m`, the lines that `-A` asks for after the last selected line
+      are still printed, as context lines whatever is on them, as in grep
+- [x] With `-m`, `-c` prints no count above NUM, and with `-v` the limit and
+      the count go by the lines that do not match
+- [x] `-m 0` ends the run at once with exit code 1, as in grep: nothing is
+      printed and no input is opened. An invalid pattern is still reported
+- [x] A NUM below 0, or too big to hold, is no limit. One that is not a
+      whole number is wrong usage, with exit code 2
+- [ ] With `-m`, standard input that is a file is left at the line after
+      the last selected one, as in grep, so that
+      `(minigrep -m 1 fish; cat) < file` prints the rest. Today more has
+      been read than was used, and the rest starts further on or is empty
+- [ ] With `-o` and with colour, an alternation in one pattern gives the
+      longest match, as in grep. Today it gives the first branch that
+      matches, so `a|ab` prints or colours `a` of `ab`. `-e a -e ab` gives
+      `ab`
+- [ ] `--group-separator=SEP` and `--no-group-separator`, as in grep. Today
+      `--` is always written between groups when a context flag is given,
+      also with `-o`, where nothing else may be printed of a group
+- [ ] `-NUM` in an argument that is not valid UTF-8, as in `-2e` with a
+      pattern in another encoding right behind it. Today that is wrong
+      usage, and `-2 -e PATTERN` has to be written
+- [x] The matched text is highlighted, and file names and line numbers are
       coloured
-- [ ] `--color=auto|always|never`; `auto` colours only when stdout is a
+- [x] The `:` and `-` after a file name or line number and the `--` between
+      groups are coloured. The colours of every piece are grep's
+- [x] `--color=auto|always|never`; `auto` colours only when stdout is a
       terminal
-- [ ] `NO_COLOR` and `TERM=dumb` turn colour off in `auto`
+- [x] `auto` is the default, and what `--color` with no value means.
+      `--colour` is the same flag
+- [x] `NO_COLOR` and `TERM=dumb` turn colour off in `auto`
+- [x] On a context line only the prefix is coloured. With `-v` the parts
+      that match are highlighted on the context lines and nothing on the
+      selected ones, as in grep
+- [x] With `-o` each part is highlighted, and with `-c` and `-l` the file
+      name is coloured
+- [ ] An empty `NO_COLOR` leaves colour on, as the NO_COLOR convention has
+      it. Today `NO_COLOR` set to nothing turns colour off like any other
+      value
+- [ ] `GREP_COLORS` sets the colours, as in grep. Today it is not read
+- [ ] A test that `auto` colours on a terminal and that `NO_COLOR` and
+      `TERM=dumb` turn it off there. Today the tests see piped output only,
+      and this was checked by hand on a pseudo-terminal
 - [ ] `--heading` prints the file name once above its matches
 
 ## 6. Speed

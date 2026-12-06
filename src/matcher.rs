@@ -1,7 +1,9 @@
 //! Builds the byte regexes from the pattern and its flags.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt;
+use std::ops::Range;
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -11,7 +13,8 @@ pub struct Options {
     pub fixed_strings: bool,
 }
 
-/// Tells whether a line matches what was asked for on the command line.
+/// Tells whether a line matches what was asked for on the command line, and
+/// which parts of it do.
 #[derive(Debug)]
 pub struct Matcher {
     /// One for each pattern. A line matches when any of them does.
@@ -22,6 +25,61 @@ impl Matcher {
     pub fn is_match(&self, line: &[u8]) -> bool {
         self.regexes.iter().any(|regex| regex.is_match(line))
     }
+
+    /// Puts the parts of `line` that match into `parts`, from left to right,
+    /// in place of what it held. No part is empty and no two overlap: each
+    /// is looked for from the end of the one before it. A line that matches
+    /// only where nothing is matched, as every line does for `x*` or the
+    /// empty pattern, has no parts.
+    ///
+    /// With several patterns the next part is the one that starts first,
+    /// and of the ones that start there, the longest. Within one pattern it
+    /// is the match the `regex` crate gives.
+    pub fn find_parts(&self, line: &[u8], parts: &mut Vec<Range<usize>>) {
+        parts.clear();
+        let mut at = 0;
+        if let [regex] = &self.regexes[..] {
+            while let Some(part) = next_part(regex, line, at) {
+                at = part.end;
+                parts.push(part);
+            }
+            return;
+        }
+        // The next part for each pattern. It is looked for again only once
+        // the search has moved past its start, so a pattern that is not on
+        // the line is tried once, however many parts the others have.
+        let next = |regex| next_part(regex, line, 0);
+        let mut next: Vec<Option<Range<usize>>> = self.regexes.iter().map(next).collect();
+        loop {
+            for (regex, next) in self.regexes.iter().zip(&mut next) {
+                if next.as_ref().is_some_and(|part| part.start < at) {
+                    *next = next_part(regex, line, at);
+                }
+            }
+            let first = next.iter().flatten();
+            let first = first.min_by_key(|part| (part.start, Reverse(part.end)));
+            let Some(part) = first.cloned() else {
+                return;
+            };
+            at = part.end;
+            parts.push(part);
+        }
+    }
+}
+
+/// The first part of `line` from `at` on that `regex` matches and that is
+/// not empty.
+fn next_part(regex: &Regex, line: &[u8], mut at: usize) -> Option<Range<usize>> {
+    while at <= line.len() {
+        let found = regex.find_at(line, at)?;
+        if !found.is_empty() {
+            return Some(found.range());
+        }
+        // An empty match is passed by. One byte on is the least that gets
+        // the search past it.
+        at = found.end() + 1;
+    }
+    None
 }
 
 /// Why a pattern could not be built.
@@ -834,6 +892,145 @@ mod tests {
         assert_eq!(Place::Characters(3, 3).to_string(), "character 3");
         assert_eq!(Place::Characters(2, 6).to_string(), "characters 2-6");
         assert_eq!(Place::End.to_string(), "the end");
+    }
+
+    /// The parts of `line` that the patterns in `arguments` match.
+    fn parts<'l>(arguments: &[&str], options: &Options, line: &'l [u8]) -> Vec<&'l [u8]> {
+        let arguments: Vec<&[u8]> = arguments.iter().map(|argument| argument.as_bytes()).collect();
+        let matcher = build(&arguments, options).unwrap();
+        // What is in it before must not be kept.
+        let mut found = vec![0..1, 7..9];
+        matcher.find_parts(line, &mut found);
+        found.into_iter().map(|part| &line[part]).collect()
+    }
+
+    /// The parts of `line` that one regex matches.
+    fn parts_of<'l>(pattern: &str, line: &'l [u8]) -> Vec<&'l [u8]> {
+        parts(&[pattern], &options(false, false), line)
+    }
+
+    const NO_PARTS: [&[u8]; 0] = [];
+
+    #[test]
+    fn parts_are_the_matches_from_left_to_right() {
+        assert_eq!(parts_of("fish", b"one fish, two fish"), [b"fish", b"fish"]);
+        assert_eq!(parts_of("[0-9]+", b"a1 b22 c333"), [&b"1"[..], b"22", b"333"]);
+        assert_eq!(parts_of("fish", b"fish"), [b"fish"]);
+        assert_eq!(parts_of("fish", b"fishfish"), [b"fish", b"fish"]);
+        assert_eq!(parts_of(".*", b"the whole line"), [b"the whole line"]);
+        assert_eq!(parts_of("fish", b"two birds"), NO_PARTS);
+        assert_eq!(parts_of("fish", b""), NO_PARTS);
+    }
+
+    #[test]
+    fn parts_do_not_overlap() {
+        assert_eq!(parts_of("aa", b"aaaaa"), [b"aa", b"aa"]);
+        assert_eq!(parts_of("aba", b"ababa"), [b"aba"]);
+        assert_eq!(parts_of("a.", b"aaab"), [b"aa", b"ab"]);
+    }
+
+    #[test]
+    fn empty_match_is_no_part() {
+        assert_eq!(parts_of("", b"fish"), NO_PARTS);
+        assert_eq!(parts_of("", b""), NO_PARTS);
+        assert_eq!(parts_of("x*", b"fish"), NO_PARTS);
+        assert_eq!(parts_of("^", b"fish"), NO_PARTS);
+        assert_eq!(parts_of("$", b"fish"), NO_PARTS);
+        assert_eq!(parts_of(r"\b", b"one fish"), NO_PARTS);
+        // The parts that are not empty are still found, also right after an
+        // empty match and at the end of the line.
+        assert_eq!(parts_of("x*", b"axxbx"), [&b"xx"[..], b"x"]);
+        assert_eq!(parts_of("i*", b"fish"), [b"i"]);
+        assert_eq!(parts_of("^|sh", b"fish"), [b"sh"]);
+        assert_eq!(parts_of("h*$", b"fish"), [b"h"]);
+        // Passing an empty match by one byte lands inside a character here.
+        assert_eq!(parts_of("x*", "\u{e9}t\u{e9}".as_bytes()), NO_PARTS);
+        assert_eq!(parts_of("t*", "\u{e9}t\u{e9}".as_bytes()), [b"t"]);
+        assert_eq!(parts_of("\u{e9}*", "a\u{e9}\u{e9}b".as_bytes()), ["\u{e9}\u{e9}".as_bytes()]);
+    }
+
+    #[test]
+    fn anchors_hold_for_the_line_and_not_for_where_the_last_part_ended() {
+        assert_eq!(parts_of("^a", b"aaa"), [b"a"]);
+        assert_eq!(parts_of("a$", b"aaa"), [b"a"]);
+        assert_eq!(parts_of("^fish ", b"fish fish fish"), [b"fish "]);
+        assert_eq!(parts_of(r"\bfish", b"fish catfish fish"), [b"fish", b"fish"]);
+        assert_eq!(parts_of(r"\Bfish", b"fish catfish fish"), [b"fish"]);
+    }
+
+    #[test]
+    fn part_is_the_match_the_regex_crate_gives() {
+        // The first branch that matches, where grep takes the longest.
+        assert_eq!(parts_of("a|ab", b"abab"), [b"a", b"a"]);
+        assert_eq!(parts_of("ab|a", b"abab"), [b"ab", b"ab"]);
+        // Greedy unless made lazy.
+        assert_eq!(parts_of("a+", b"aaa baa"), [&b"aaa"[..], b"aa"]);
+        assert_eq!(parts_of("a+?", b"aaa"), [b"a", b"a", b"a"]);
+        assert_eq!(parts_of("<.*>", b"<a> <b>"), [b"<a> <b>"]);
+        assert_eq!(parts_of("<.*?>", b"<a> <b>"), [b"<a>", b"<b>"]);
+        // The whole match, whatever groups it has.
+        assert_eq!(parts_of("f(i)(?P<s>s)h", b"a fish"), [b"fish"]);
+    }
+
+    #[test]
+    fn parts_go_by_the_flags() {
+        let ignoring_case = options(true, false);
+        let found = parts(&["fish"], &ignoring_case, b"Fish FISH fish");
+        assert_eq!(found, [b"Fish", b"FISH", b"fish"]);
+        let plain = options(false, true);
+        assert_eq!(parts(&["a.b"], &plain, b"a.b axb a.b"), [b"a.b", b"a.b"]);
+        assert_eq!(parts(&["*"], &plain, b"2 * 3 * 4"), [b"*", b"*"]);
+        assert_eq!(parts(&[""], &plain, b"fish"), NO_PARTS);
+    }
+
+    #[test]
+    fn parts_are_bytes_of_the_line_also_where_it_is_not_valid_utf8() {
+        assert_eq!(parts_of("fish", b"\xff fish \xfe fish\xff"), [b"fish", b"fish"]);
+        assert_eq!(parts_of(".+", b"ab\xffcd"), [b"ab", b"cd"]);
+        assert_eq!(parts_of(".", "\u{e9}a".as_bytes()), ["\u{e9}".as_bytes(), b"a"]);
+        assert_eq!(parts_of(r"(?-u:[^ ])+", b"a\xff b"), [&b"a\xff"[..], b"b"]);
+    }
+
+    #[test]
+    fn with_several_patterns_the_part_that_starts_first_comes_next() {
+        let regex = options(false, false);
+        let line = b"red fish, blue cat";
+        assert_eq!(parts(&["cat", "fish"], &regex, line), [&b"fish"[..], b"cat"]);
+        assert_eq!(parts(&["fish", "cat"], &regex, line), [&b"fish"[..], b"cat"]);
+        assert_eq!(parts(&["cat\nfish"], &regex, line), [&b"fish"[..], b"cat"]);
+        assert_eq!(parts(&["fish", "red fish"], &regex, line), [b"red fish"]);
+        assert_eq!(parts(&["dog", "fish", "bird"], &regex, line), [b"fish"]);
+        assert_eq!(parts(&["dog", "bird"], &regex, line), NO_PARTS);
+    }
+
+    #[test]
+    fn with_several_patterns_the_longest_of_the_parts_that_start_together_wins() {
+        let regex = options(false, false);
+        for patterns in [["a", "ab"], ["ab", "a"]] {
+            assert_eq!(parts(&patterns, &regex, b"abab a"), [&b"ab"[..], b"ab", b"a"]);
+        }
+        for patterns in [["fish", "fi"], ["fi", "fish"]] {
+            assert_eq!(parts(&patterns, &regex, b"fish fin"), [&b"fish"[..], b"fi"]);
+        }
+        // Each pattern still gives the match the `regex` crate gives for it.
+        assert_eq!(parts(&["a|abc", "ab"], &regex, b"abc"), [b"ab"]);
+    }
+
+    #[test]
+    fn with_several_patterns_a_part_that_another_overlaps_is_looked_for_again() {
+        let regex = options(false, false);
+        assert_eq!(parts(&["ab", "bc"], &regex, b"abcbc"), [b"ab", b"bc"]);
+        assert_eq!(parts(&["bc", "ab"], &regex, b"abcbc"), [b"ab", b"bc"]);
+        assert_eq!(parts(&["aba", "b"], &regex, b"ababab"), [&b"aba"[..], b"b", b"b"]);
+        assert_eq!(parts(&["abc", "bcd", "cde"], &regex, b"abcdefg"), [b"abc"]);
+    }
+
+    #[test]
+    fn with_several_patterns_an_empty_match_of_one_does_not_hide_the_others() {
+        let regex = options(false, false);
+        assert_eq!(parts(&["", "fish"], &regex, b"a fish"), [b"fish"]);
+        assert_eq!(parts(&["x*", "sh", "^"], &regex, b"fish x"), [&b"sh"[..], b"x"]);
+        assert_eq!(parts(&["", "^", "$"], &regex, b"a fish"), NO_PARTS);
     }
 
     #[test]

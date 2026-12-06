@@ -463,6 +463,442 @@ fn e_with_newlines_in_a_pattern_adds_each_line_as_a_pattern() {
         .stderr("");
 }
 
+/// `fish` on lines 2, 5, 6 and 9 of ten.
+const FOUR_FISH: &str = "frog\nfish 2\nnewt\nheron\nfish 5\nfish 6\nlily\nduck\nfish 9\nswan\n";
+
+#[test]
+fn m_stops_after_that_many_matching_lines() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    for flags in [&["-m", "2"][..], &["-m2"], &["--max-count=2"]] {
+        minigrep(&dir)
+            .args(flags)
+            .args(["-n", "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("2:fish 2\n5:fish 5\n")
+            .stderr("");
+    }
+    // A file with fewer matching lines is printed as without the flag.
+    minigrep(&dir)
+        .args(["-m", "7", "-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("2:fish 2\n5:fish 5\n6:fish 6\n9:fish 9\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-m", "2", "shark", "a.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn m_counts_for_each_input_on_its_own() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    fs::write(dir.path().join("b.txt"), "fish 1\ncat\nfish 3\n").unwrap();
+    minigrep(&dir)
+        .args(["-m", "1", "-n", "fish", "a.txt", "-", "b.txt"])
+        .write_stdin("dog\nfish 2\nfish 3\n")
+        .assert()
+        .success()
+        .stdout("a.txt:2:fish 2\n(standard input):2:fish 2\nb.txt:1:fish 1\n")
+        .stderr("");
+}
+
+#[test]
+fn m_counts_for_each_file_under_a_folder() {
+    let dir = dir();
+    fs::create_dir_all(dir.path().join("tree/sub")).unwrap();
+    fs::write(dir.path().join("tree/a.txt"), FOUR_FISH).unwrap();
+    fs::write(dir.path().join("tree/sub/b.txt"), "fish 1\ncat\nfish 3\n").unwrap();
+    minigrep(&dir)
+        .args(["-r", "-m", "1", "-n", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:2:fish 2\ntree/sub/b.txt:1:fish 1\n")
+        .stderr("");
+}
+
+#[test]
+fn m_with_c_prints_no_count_above_the_limit() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    fs::write(dir.path().join("b.txt"), "fish 1\ncat\n").unwrap();
+    minigrep(&dir)
+        .args(["-m", "3", "-c", "fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:3\nb.txt:1\n")
+        .stderr("");
+}
+
+#[test]
+fn m_with_v_goes_by_the_lines_that_do_not_match() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    minigrep(&dir)
+        .args(["-m", "3", "-v", "-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1:frog\n3:newt\n4:heron\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-m", "3", "-v", "-c", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("3\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-m", "9", "-v", "-c", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("6\n")
+        .stderr("");
+}
+
+#[test]
+fn m_with_o_prints_every_part_of_the_lines_it_allows() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish, two fish\nred fish\nblue fish\n").unwrap();
+    minigrep(&dir)
+        .args(["-m", "2", "-o", "-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1:fish\n1:fish\n2:fish\n")
+        .stderr("");
+}
+
+#[test]
+fn m_changes_nothing_with_l_or_q() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    fs::write(dir.path().join("b.txt"), "fish 1\n").unwrap();
+    minigrep(&dir)
+        .args(["-m", "1", "-l", "fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt\nb.txt\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-m", "3", "-q", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}
+
+// As in grep, no line can be selected with `-m 0`, so the run ends before
+// any input is opened.
+#[test]
+fn m_0_exits_1_at_once_without_opening_any_input() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    let cases: [&[&str]; 6] = [
+        &["-m", "0", "fish", "a.txt"],
+        &["-m", "0", "-c", "fish", "a.txt", "a.txt"],
+        &["-m", "0", "-l", "fish", "a.txt"],
+        &["-m", "0", "-v", "fish", "a.txt"],
+        &["-m", "0", "fish", "a.txt", "missing.txt", "."],
+        &["-m", "0", "-r", "fish"],
+    ];
+    for args in cases {
+        minigrep(&dir)
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("");
+    }
+}
+
+#[test]
+fn m_0_still_reports_a_pattern_or_a_glob_that_cannot_be_used() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    minigrep(&dir)
+        .args(["-m", "0", "fi(sh", "a.txt"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr("minigrep: invalid pattern 'fi(sh' at character 3: unclosed group\n");
+    minigrep(&dir)
+        .args(["-m", "0", "-r", "--include", "", "fish"])
+        .assert()
+        .code(2)
+        .stdout("");
+}
+
+#[test]
+fn m_below_0_or_too_big_to_hold_is_no_limit() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    for value in ["-1", "-7", "99999999999999999999999999"] {
+        minigrep(&dir)
+            .args(["-m", value, "-c", "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("4\n")
+            .stderr("");
+        minigrep(&dir)
+            .args(["-m", value, "-c", "-v", "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("6\n")
+            .stderr("");
+    }
+}
+
+#[test]
+fn m_that_is_not_a_number_of_lines_is_wrong_usage() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), FOUR_FISH).unwrap();
+    for value in ["x", "1x", "", "1.5"] {
+        minigrep(&dir)
+            .args(["-m", value, "fish", "a.txt"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!(
+                "minigrep: invalid value '{value}' for '--max-count <NUM>': \
+                 not a number of lines; try 'minigrep --help'\n"
+            ));
+    }
+}
+
+#[test]
+fn m_stops_reading_at_the_last_line_it_allows() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = dir();
+    let mut child = minigrep_std(&dir)
+        .args(["-m", "2", "-A", "1", "fish"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The input stays open: only the limit can end the run.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"one fish\ntwo birds\nred fish\nfrog\n").unwrap();
+    stdin.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("still reading standard input after the last line the limit allows");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(stdin);
+    assert_eq!(status.code(), Some(0));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stdout, b"one fish\ntwo birds\nred fish\nfrog\n");
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn o_prints_only_the_parts_that_match_each_on_a_line_of_its_own() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish, two fish\ntwo birds\nred fish\n").unwrap();
+    for flag in ["-o", "--only-matching"] {
+        minigrep(&dir)
+            .args([flag, "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("fish\nfish\nfish\n")
+            .stderr("");
+    }
+    minigrep(&dir)
+        .args(["-o", "[a-z]+ fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("one fish\ntwo fish\nred fish\n")
+        .stderr("");
+}
+
+#[test]
+fn o_puts_the_file_name_and_the_line_number_before_each_part() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish, two fish\ntwo birds\nred fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "blue fish\n").unwrap();
+    minigrep(&dir)
+        .args(["-o", "-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1:fish\n1:fish\n3:fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "[a-z]+ fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:one fish\na.txt:two fish\na.txt:red fish\nb.txt:blue fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-on", "[a-z]+ fish", "b.txt", "-", "a.txt"])
+        .write_stdin("no birds\nbig fish")
+        .assert()
+        .success()
+        .stdout(
+            "b.txt:1:blue fish\n(standard input):2:big fish\n\
+             a.txt:1:one fish\na.txt:1:two fish\na.txt:3:red fish\n",
+        )
+        .stderr("");
+}
+
+#[test]
+fn o_exits_1_and_prints_nothing_when_no_line_matches() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    minigrep(&dir)
+        .args(["-o", "cat", "a.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn o_works_with_i_and_f_and_prints_the_text_as_the_file_has_it() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "One Fish, two FISH\na.b axb A.B\n").unwrap();
+    minigrep(&dir)
+        .args(["-o", "-i", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("Fish\nFISH\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "-F", "a.b", "a.txt"])
+        .assert()
+        .success()
+        .stdout("a.b\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-oFi", "a.b", "a.txt"])
+        .assert()
+        .success()
+        .stdout("a.b\nA.B\n")
+        .stderr("");
+}
+
+#[test]
+fn o_with_several_patterns_prints_the_part_that_starts_first_and_is_longest() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "red fish, blue cat\nfishing\n").unwrap();
+    // In either order: where a part is on the line decides, not which
+    // pattern found it.
+    let cases: [&[&str]; 3] = [
+        &["-e", "cat", "-e", "fish", "-e", "fi", "-e", "red fish"],
+        &["-e", "red fish", "-e", "fi", "-e", "fish", "-e", "cat"],
+        &["cat\nfish\nfi\nred fish"],
+    ];
+    for patterns in cases {
+        minigrep(&dir)
+            .args(["-o", "-n"])
+            .args(patterns)
+            .arg("a.txt")
+            .assert()
+            .success()
+            .stdout("1:red fish\n1:cat\n2:fish\n")
+            .stderr("");
+    }
+}
+
+#[test]
+fn o_prints_nothing_for_a_line_that_matches_without_any_text() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\nxx ox\n").unwrap();
+    // The empty pattern matches every line, and no text on it.
+    minigrep(&dir)
+        .args(["-o", "", "a.txt"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+    // `x*` matches the first line without any text, so the line is selected
+    // and has nothing to print.
+    minigrep(&dir)
+        .args(["-o", "-n", "x*", "a.txt"])
+        .assert()
+        .success()
+        .stdout("2:xx\n2:x\n")
+        .stderr("");
+}
+
+#[test]
+fn o_with_v_prints_nothing_and_exits_by_the_lines_that_do_not_match() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nred fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "one fish\nred fish\n").unwrap();
+    // A selected line is one that does not match, so no part of it does.
+    minigrep(&dir)
+        .args(["-o", "-v", "-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "-v", "fish", "b.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn o_changes_nothing_with_c_l_or_q() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish, two fish\ntwo birds\nred fish\n").unwrap();
+    // The count is of lines, not of parts.
+    minigrep(&dir)
+        .args(["-o", "-c", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("2\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "-c", "-v", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "-l", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-o", "-q", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn o_works_under_a_folder() {
+    let dir = dir();
+    fs::create_dir_all(dir.path().join("tree/sub")).unwrap();
+    fs::write(dir.path().join("tree/sub/b.txt"), "cat\nblue fish\n").unwrap();
+    fs::write(dir.path().join("tree/a.txt"), "one fish, two fish\n").unwrap();
+    minigrep(&dir)
+        .args(["-r", "-o", "-n", "[a-z]+ fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:1:one fish\ntree/a.txt:1:two fish\ntree/sub/b.txt:2:blue fish\n")
+        .stderr("");
+}
+
 #[test]
 fn l_prints_only_the_names_of_the_files_that_have_a_match() {
     let dir = dir();

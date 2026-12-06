@@ -1,21 +1,93 @@
 //! Output formatting and colour.
 
-use std::io;
+use std::io::{self, IsTerminal};
+use std::ops::Range;
 use std::path::Path;
 
-use termcolor::WriteColor;
+use termcolor::{BufferedStandardStream, Color, ColorChoice, ColorSpec, WriteColor};
 
 pub struct Options {
     /// Print the name of the file before each line.
     pub file_name: bool,
     pub line_number: bool,
+    /// Write a line of `--` between two printed lines that are not next to
+    /// each other in one file, as grep does when context lines are asked for.
+    pub group_separator: bool,
+    /// Print only the parts of a line that match, each on a line of its own,
+    /// in place of the line.
+    pub only_matching: bool,
+}
+
+/// When the output is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coloring {
+    /// When standard output is a terminal that takes colours.
+    Auto,
+    Always,
+    Never,
+}
+
+/// The line that stands between two groups of lines, without its `\n`.
+const GROUP_SEPARATOR: &[u8] = b"--";
+
+/// What each piece of the output is coloured with. The colours are grep's.
+struct Colors {
+    file_name: ColorSpec,
+    line_number: ColorSpec,
+    /// The `:` or `-` after a file name or a line number, and the `--`
+    /// between groups.
+    separator: ColorSpec,
+    /// A part of a line that matches.
+    matched: ColorSpec,
+}
+
+impl Colors {
+    fn new() -> Colors {
+        let plain = |color| {
+            let mut spec = ColorSpec::new();
+            // Each coloured piece is followed by a reset, so none is needed
+            // before the next.
+            spec.set_fg(Some(color)).set_reset(false);
+            spec
+        };
+        let mut matched = plain(Color::Red);
+        matched.set_bold(true);
+        Colors {
+            file_name: plain(Color::Magenta),
+            line_number: plain(Color::Green),
+            separator: plain(Color::Cyan),
+            matched,
+        }
+    }
 }
 
 pub struct Printer<W> {
     out: W,
     options: Options,
+    colors: Colors,
     /// The name of the file being searched, as the bytes it was given in.
     file_name: Vec<u8>,
+    /// The number of the line written last, if a line of the file being
+    /// searched has been written. A line that was handed over counts, also
+    /// when nothing was written of it.
+    last_line: Option<u64>,
+    /// Whether a line of any file has been written, counted the same way.
+    any_line: bool,
+}
+
+impl Printer<BufferedStandardStream> {
+    /// The printer that writes to standard output, through a buffer.
+    pub fn stdout(options: Options, coloring: Coloring) -> Self {
+        let choice = match coloring {
+            Coloring::Always => ColorChoice::Always,
+            Coloring::Never => ColorChoice::Never,
+            // `ColorChoice::Auto` goes by `TERM` and `NO_COLOR`, and leaves
+            // out whether the output is a terminal at all.
+            Coloring::Auto if io::stdout().is_terminal() => ColorChoice::Auto,
+            Coloring::Auto => ColorChoice::Never,
+        };
+        Printer::new(BufferedStandardStream::stdout(choice), options)
+    }
 }
 
 impl<W: WriteColor> Printer<W> {
@@ -23,7 +95,10 @@ impl<W: WriteColor> Printer<W> {
         Printer {
             out,
             options,
+            colors: Colors::new(),
             file_name: Vec::new(),
+            last_line: None,
+            any_line: false,
         }
     }
 
@@ -32,41 +107,134 @@ impl<W: WriteColor> Printer<W> {
         self.file_name.clear();
         self.file_name
             .extend_from_slice(path.as_os_str().as_encoded_bytes());
+        self.last_line = None;
+    }
+
+    /// Whether the places of the parts of a line that match are of use: to
+    /// print only those, or to colour them. Finding them costs a search of
+    /// the line, so they are not asked for otherwise.
+    pub fn wants_parts(&self) -> bool {
+        self.options.only_matching || self.out.supports_color()
     }
 
     /// Writes one selected line. `line` holds the bytes read from the input,
     /// with the line ending if there was one; a line without one gets `\n`.
-    pub fn selected(&mut self, number: u64, line: &[u8]) -> io::Result<()> {
-        self.file_name_prefix()?;
-        if self.options.line_number {
-            write!(self.out, "{number}:")?;
+    /// The lines of a file are written in the order they have in it.
+    ///
+    /// `parts` names the parts of the line that match, from left to right,
+    /// and can be left empty unless `wants_parts` says otherwise. They are
+    /// coloured. With `only_matching` they are all that is written, each on
+    /// a line of its own with the prefix of the line. A line with no parts
+    /// then counts as a line all the same: the `--` between groups goes
+    /// where it would if the lines were written whole.
+    pub fn selected(&mut self, number: u64, line: &[u8], parts: &[Range<usize>]) -> io::Result<()> {
+        self.line(number, line, parts, b":")
+    }
+
+    /// Writes one line that is not selected but printed with a selected line
+    /// near it. It differs from a selected line in what comes after the file
+    /// name and the line number: `-`, where a selected line has `:`.
+    pub fn context(&mut self, number: u64, line: &[u8], parts: &[Range<usize>]) -> io::Result<()> {
+        self.line(number, line, parts, b"-")
+    }
+
+    fn line(
+        &mut self,
+        number: u64,
+        line: &[u8],
+        parts: &[Range<usize>],
+        after_prefix: &[u8],
+    ) -> io::Result<()> {
+        self.begin_line(number)?;
+        if self.options.only_matching {
+            for part in parts {
+                self.line_prefix(number, after_prefix)?;
+                self.matched(&line[part.clone()])?;
+                self.out.write_all(b"\n")?;
+            }
+            return Ok(());
         }
-        self.out.write_all(line)?;
+        self.line_prefix(number, after_prefix)?;
+        let mut written = 0;
+        for part in parts {
+            self.out.write_all(&line[written..part.start])?;
+            self.matched(&line[part.clone()])?;
+            written = part.end;
+        }
+        self.out.write_all(&line[written..])?;
         if !line.ends_with(b"\n") {
             self.out.write_all(b"\n")?;
         }
         Ok(())
     }
 
+    /// Takes note of the line that is written next, and writes the `--`
+    /// that comes before it if it starts a group.
+    fn begin_line(&mut self, number: u64) -> io::Result<()> {
+        // A group ends where a line of the file was left out, and at the end
+        // of the file.
+        let follows_last = self.last_line.is_some_and(|last| last + 1 == number);
+        if self.options.group_separator && self.any_line && !follows_last {
+            self.out.set_color(&self.colors.separator)?;
+            self.out.write_all(GROUP_SEPARATOR)?;
+            self.out.reset()?;
+            self.out.write_all(b"\n")?;
+        }
+        self.last_line = Some(number);
+        self.any_line = true;
+        Ok(())
+    }
+
+    fn line_prefix(&mut self, number: u64, after_prefix: &[u8]) -> io::Result<()> {
+        self.file_name_prefix(after_prefix)?;
+        if self.options.line_number {
+            self.out.set_color(&self.colors.line_number)?;
+            write!(self.out, "{number}")?;
+            self.out.reset()?;
+            self.separator(after_prefix)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a part of a line that matches.
+    fn matched(&mut self, part: &[u8]) -> io::Result<()> {
+        self.out.set_color(&self.colors.matched)?;
+        self.out.write_all(part)?;
+        self.out.reset()
+    }
+
+    /// Writes the `:` or `-` that ends a part of the prefix.
+    fn separator(&mut self, separator: &[u8]) -> io::Result<()> {
+        self.out.set_color(&self.colors.separator)?;
+        self.out.write_all(separator)?;
+        self.out.reset()
+    }
+
     /// Writes how many lines of the current file were selected.
     pub fn count(&mut self, selected: u64) -> io::Result<()> {
-        self.file_name_prefix()?;
+        self.file_name_prefix(b":")?;
         writeln!(self.out, "{selected}")
     }
 
     /// Writes the name of the current file on a line of its own, whether or
     /// not lines get the file name as a prefix.
     pub fn file_name_only(&mut self) -> io::Result<()> {
-        self.out.write_all(&self.file_name)?;
+        self.file_name()?;
         self.out.write_all(b"\n")
     }
 
-    fn file_name_prefix(&mut self) -> io::Result<()> {
+    fn file_name_prefix(&mut self, after_prefix: &[u8]) -> io::Result<()> {
         if self.options.file_name {
-            self.out.write_all(&self.file_name)?;
-            self.out.write_all(b":")?;
+            self.file_name()?;
+            self.separator(after_prefix)?;
         }
         Ok(())
+    }
+
+    fn file_name(&mut self) -> io::Result<()> {
+        self.out.set_color(&self.colors.file_name)?;
+        self.out.write_all(&self.file_name)?;
+        self.out.reset()
     }
 
     /// Sends everything written so far on to the output.
@@ -78,17 +246,19 @@ impl<W: WriteColor> Printer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termcolor::NoColor;
+    use termcolor::{Ansi, NoColor};
 
     fn print(line_number: bool, lines: &[(u64, &[u8])]) -> Vec<u8> {
         let options = Options {
             file_name: false,
             line_number,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, options);
         for &(number, line) in lines {
-            printer.selected(number, line).unwrap();
+            printer.selected(number, line, &[]).unwrap();
         }
         out.into_inner()
     }
@@ -98,12 +268,14 @@ mod tests {
         let options = Options {
             file_name: true,
             line_number,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, options);
         for &(path, line) in files {
             printer.begin_file(path);
-            printer.selected(5, line).unwrap();
+            printer.selected(5, line, &[]).unwrap();
         }
         out.into_inner()
     }
@@ -152,12 +324,351 @@ mod tests {
         let options = Options {
             file_name: false,
             line_number: false,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, options);
         printer.begin_file(Path::new("a.txt"));
-        printer.selected(1, b"foo\n").unwrap();
+        printer.selected(1, b"foo\n", &[]).unwrap();
         assert_eq!(out.into_inner(), b"foo\n");
+    }
+
+    /// What a line is written as: selected, or as context.
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Selected,
+        Context,
+    }
+    use Kind::{Context, Selected};
+
+    /// Prints the lines of each file in turn, with `--` between groups.
+    fn print_groups(options: Options, files: &[(&str, &[(Kind, u64)])]) -> Vec<u8> {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, options);
+        for &(path, lines) in files {
+            printer.begin_file(Path::new(path));
+            for &(kind, number) in lines {
+                match kind {
+                    Selected => printer.selected(number, b"foo\n", &[]).unwrap(),
+                    Context => printer.context(number, b"bar\n", &[]).unwrap(),
+                }
+            }
+        }
+        out.into_inner()
+    }
+
+    const fn grouped(file_name: bool, line_number: bool) -> Options {
+        Options {
+            file_name,
+            line_number,
+            group_separator: true,
+            only_matching: false,
+        }
+    }
+
+    /// The same, printing only the parts of a line.
+    const fn parts_only(file_name: bool, line_number: bool) -> Options {
+        Options {
+            only_matching: true,
+            ..grouped(file_name, line_number)
+        }
+    }
+
+    #[test]
+    fn context_line_has_a_dash_where_a_selected_line_has_a_colon() {
+        let files: &[(&str, &[(Kind, u64)])] = &[("a.txt", &[(Context, 4), (Selected, 5)])];
+        assert_eq!(print_groups(grouped(false, false), files), b"bar\nfoo\n");
+        assert_eq!(print_groups(grouped(false, true), files), b"4-bar\n5:foo\n");
+        assert_eq!(
+            print_groups(grouped(true, false), files),
+            b"a.txt-bar\na.txt:foo\n"
+        );
+        assert_eq!(
+            print_groups(grouped(true, true), files),
+            b"a.txt-4-bar\na.txt:5:foo\n"
+        );
+    }
+
+    #[test]
+    fn context_line_is_written_like_a_selected_line_otherwise() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, grouped(false, true));
+        printer.context(1, b"a\xffb\r\n", &[]).unwrap();
+        printer.context(2, b"no ending", &[]).unwrap();
+        printer.context(3, b"", &[]).unwrap();
+        assert_eq!(out.into_inner(), b"1-a\xffb\r\n2-no ending\n3-\n");
+    }
+
+    #[test]
+    fn group_separator_comes_between_lines_that_are_not_next_to_each_other() {
+        let files: &[(&str, &[(Kind, u64)])] = &[(
+            "a.txt",
+            &[
+                (Context, 2),
+                (Selected, 3),
+                (Selected, 4),
+                (Context, 5),
+                (Context, 7),
+                (Selected, 8),
+                (Selected, 10),
+                (Selected, 12),
+                (Context, 13),
+            ],
+        )];
+        assert_eq!(
+            print_groups(grouped(false, true), files),
+            b"2-bar\n3:foo\n4:foo\n5-bar\n--\n7-bar\n8:foo\n--\n10:foo\n--\n12:foo\n13-bar\n"
+        );
+    }
+
+    #[test]
+    fn group_separator_comes_between_the_lines_of_two_files() {
+        let files: &[(&str, &[(Kind, u64)])] = &[
+            ("a.txt", &[(Selected, 1), (Context, 2)]),
+            ("none.txt", &[]),
+            // Its first line is not line 1, and follows on the number of the
+            // line before it, which was in another file.
+            ("b.txt", &[(Context, 3), (Selected, 4)]),
+            ("a.txt", &[(Selected, 5)]),
+        ];
+        assert_eq!(
+            print_groups(grouped(true, false), files),
+            b"a.txt:foo\na.txt-bar\n--\nb.txt-bar\nb.txt:foo\n--\na.txt:foo\n"
+        );
+    }
+
+    #[test]
+    fn group_separator_is_not_the_first_or_the_last_line() {
+        let files: &[(&str, &[(Kind, u64)])] = &[
+            ("none.txt", &[]),
+            ("a.txt", &[(Context, 7), (Selected, 8)]),
+            ("none.txt", &[]),
+        ];
+        assert_eq!(print_groups(grouped(false, true), files), b"7-bar\n8:foo\n");
+    }
+
+    #[test]
+    fn group_separator_is_not_written_unless_asked_for() {
+        let options = Options {
+            file_name: true,
+            line_number: true,
+            group_separator: false,
+            only_matching: false,
+        };
+        let files: &[(&str, &[(Kind, u64)])] = &[
+            ("a.txt", &[(Selected, 1), (Selected, 5)]),
+            ("b.txt", &[(Selected, 2)]),
+        ];
+        assert_eq!(
+            print_groups(options, files),
+            b"a.txt:1:foo\na.txt:5:foo\nb.txt:2:foo\n"
+        );
+    }
+
+    #[test]
+    fn group_separator_does_not_come_between_counts_or_file_names() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, grouped(true, true));
+        printer.begin_file(Path::new("a.txt"));
+        printer.count(3).unwrap();
+        printer.file_name_only().unwrap();
+        printer.begin_file(Path::new("b.txt"));
+        printer.count(0).unwrap();
+        printer.file_name_only().unwrap();
+        assert_eq!(out.into_inner(), b"a.txt:3\na.txt\nb.txt:0\nb.txt\n");
+    }
+
+    #[test]
+    fn parts_are_each_written_on_a_line_of_their_own_with_the_prefix_of_the_line() {
+        let line = b"one fish, two fish";
+        let parts = [4..8, 14..18];
+        let print = |file_name, line_number| {
+            let mut out = NoColor::new(Vec::new());
+            let mut printer = Printer::new(&mut out, parts_only(file_name, line_number));
+            printer.begin_file(Path::new("a.txt"));
+            printer.selected(7, line, &parts).unwrap();
+            printer.context(8, line, &parts[1..]).unwrap();
+            out.into_inner()
+        };
+        assert_eq!(print(false, false), b"fish\nfish\nfish\n");
+        assert_eq!(print(false, true), b"7:fish\n7:fish\n8-fish\n");
+        assert_eq!(print(true, false), b"a.txt:fish\na.txt:fish\na.txt-fish\n");
+        assert_eq!(print(true, true), b"a.txt:7:fish\na.txt:7:fish\na.txt-8-fish\n");
+    }
+
+    #[test]
+    fn parts_are_written_with_the_bytes_they_have() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, parts_only(false, false));
+        // The line ending is left out, whatever it is.
+        printer.selected(1, b"a\xffb \r c\r\n", &[0..3, 4..5, 6..7]).unwrap();
+        printer.selected(2, b"last", &[0..4]).unwrap();
+        assert_eq!(out.into_inner(), b"a\xffb\n\r\nc\nlast\n");
+    }
+
+    #[test]
+    fn line_with_no_parts_writes_nothing_and_counts_as_a_line_for_the_separator() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, parts_only(false, true));
+        printer.begin_file(Path::new("a.txt"));
+        // Lines 1 to 3 are one group, though only the first is seen.
+        printer.selected(1, b"foo", &[0..3]).unwrap();
+        printer.context(2, b"bar", &[]).unwrap();
+        printer.selected(3, b"foo", &[0..3]).unwrap();
+        // Line 5 starts a group and line 7 the next, though line 5 is not
+        // seen.
+        printer.selected(5, b"bar", &[]).unwrap();
+        printer.selected(7, b"foo", &[0..3]).unwrap();
+        assert_eq!(out.into_inner(), b"1:foo\n3:foo\n--\n--\n7:foo\n");
+
+        // A line that is not seen is a first line too.
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, parts_only(false, true));
+        printer.begin_file(Path::new("a.txt"));
+        printer.selected(1, b"bar", &[]).unwrap();
+        printer.begin_file(Path::new("b.txt"));
+        printer.selected(1, b"foo", &[0..3]).unwrap();
+        assert_eq!(out.into_inner(), b"--\n1:foo\n");
+    }
+
+    // The escapes that `termcolor::Ansi` writes for each piece, and the one
+    // that ends every piece.
+    const FILE: &str = "\x1b[35m";
+    const NUMBER: &str = "\x1b[32m";
+    const SEPARATOR: &str = "\x1b[36m";
+    const MATCH: &str = "\x1b[1m\x1b[31m";
+    const END: &str = "\x1b[0m";
+
+    /// Prints with colours, and gives what was written as text.
+    fn in_color(options: Options, print: impl FnOnce(&mut Printer<&mut Ansi<Vec<u8>>>)) -> String {
+        let mut out = Ansi::new(Vec::new());
+        let mut printer = Printer::new(&mut out, options);
+        printer.begin_file(Path::new("a.txt"));
+        print(&mut printer);
+        String::from_utf8(out.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn parts_are_wanted_to_print_only_them_or_to_color_them() {
+        let wants = |options| Printer::new(NoColor::new(Vec::new()), options).wants_parts();
+        assert!(!wants(grouped(true, true)));
+        assert!(wants(parts_only(false, false)));
+        let wants = |options| Printer::new(Ansi::new(Vec::new()), options).wants_parts();
+        assert!(wants(grouped(false, false)));
+        assert!(wants(parts_only(false, false)));
+    }
+
+    #[test]
+    fn parts_of_a_line_are_colored_and_the_rest_of_it_is_not() {
+        let line = b"one fish, two fish\n";
+        let out = in_color(grouped(false, false), |printer| {
+            printer.selected(1, line, &[4..8, 14..18]).unwrap();
+        });
+        assert_eq!(out, format!("one {MATCH}fish{END}, two {MATCH}fish{END}\n"));
+        // At the start of the line, next to each other, and up to its end.
+        let out = in_color(grouped(false, false), |printer| {
+            printer.selected(1, b"fishfish", &[0..4, 4..8]).unwrap();
+            printer.selected(2, b"fish\r\n", &[0..4]).unwrap();
+        });
+        assert_eq!(out, format!("{MATCH}fish{END}{MATCH}fish{END}\n{MATCH}fish{END}\r\n"));
+    }
+
+    #[test]
+    fn line_with_no_parts_has_no_color_in_its_text() {
+        let out = in_color(grouped(false, false), |printer| {
+            printer.selected(1, b"one fish\n", &[]).unwrap();
+            printer.context(2, b"two birds", &[]).unwrap();
+        });
+        assert_eq!(out, "one fish\ntwo birds\n");
+    }
+
+    #[test]
+    fn file_name_line_number_and_what_comes_after_each_are_colored() {
+        fn print(printer: &mut Printer<&mut Ansi<Vec<u8>>>) {
+            printer.selected(7, b"a fish\n", &[2..6]).unwrap();
+            printer.context(8, b"bird\n", &[]).unwrap();
+        }
+        let colon = format!("{SEPARATOR}:{END}");
+        let dash = format!("{SEPARATOR}-{END}");
+        let file = format!("{FILE}a.txt{END}");
+        let fish = format!("a {MATCH}fish{END}\n");
+        assert_eq!(
+            in_color(grouped(false, true), print),
+            format!("{NUMBER}7{END}{colon}{fish}{NUMBER}8{END}{dash}bird\n")
+        );
+        assert_eq!(
+            in_color(grouped(true, false), print),
+            format!("{file}{colon}{fish}{file}{dash}bird\n")
+        );
+        assert_eq!(
+            in_color(grouped(true, true), print),
+            format!(
+                "{file}{colon}{NUMBER}7{END}{colon}{fish}{file}{dash}{NUMBER}8{END}{dash}bird\n"
+            )
+        );
+    }
+
+    #[test]
+    fn parts_of_a_context_line_are_colored_like_those_of_a_selected_line() {
+        let out = in_color(grouped(false, true), |printer| {
+            printer.context(3, b"a fish\n", &[2..6]).unwrap();
+        });
+        assert_eq!(out, format!("{NUMBER}3{END}{SEPARATOR}-{END}a {MATCH}fish{END}\n"));
+    }
+
+    #[test]
+    fn group_separator_is_colored_and_its_line_ending_is_not() {
+        let out = in_color(grouped(false, false), |printer| {
+            printer.selected(1, b"foo\n", &[]).unwrap();
+            printer.selected(5, b"bar\n", &[]).unwrap();
+        });
+        assert_eq!(out, format!("foo\n{SEPARATOR}--{END}\nbar\n"));
+    }
+
+    #[test]
+    fn parts_printed_on_their_own_are_colored_each_with_the_colored_prefix() {
+        let out = in_color(parts_only(true, true), |printer| {
+            printer.selected(7, b"one fish, two fish\n", &[4..8, 14..18]).unwrap();
+            printer.context(9, b"red fish\n", &[4..8]).unwrap();
+        });
+        let prefix = |separator| {
+            format!("{FILE}a.txt{END}{SEPARATOR}{separator}{END}{NUMBER}")
+        };
+        let selected = format!("{}7{END}{SEPARATOR}:{END}{MATCH}fish{END}\n", prefix(':'));
+        let context = format!("{}9{END}{SEPARATOR}-{END}{MATCH}fish{END}\n", prefix('-'));
+        assert_eq!(out, format!("{selected}{selected}{SEPARATOR}--{END}\n{context}"));
+    }
+
+    #[test]
+    fn count_has_a_colored_file_name_and_file_name_only_is_colored() {
+        let out = in_color(grouped(true, true), |printer| {
+            printer.count(3).unwrap();
+            printer.file_name_only().unwrap();
+        });
+        assert_eq!(
+            out,
+            format!("{FILE}a.txt{END}{SEPARATOR}:{END}3\n{FILE}a.txt{END}\n")
+        );
+        // A count with no file name has nothing to colour.
+        let out = in_color(grouped(false, true), |printer| printer.count(3).unwrap());
+        assert_eq!(out, "3\n");
+    }
+
+    #[test]
+    fn nothing_is_colored_when_the_output_takes_no_colors() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, grouped(true, true));
+        printer.begin_file(Path::new("a.txt"));
+        printer.selected(1, b"a fish\n", &[2..6]).unwrap();
+        printer.context(2, b"a fish\n", &[2..6]).unwrap();
+        printer.selected(7, b"fish\n", &[0..4]).unwrap();
+        printer.count(3).unwrap();
+        printer.file_name_only().unwrap();
+        assert_eq!(
+            out.into_inner(),
+            b"a.txt:1:a fish\na.txt-2-a fish\n--\na.txt:7:fish\na.txt:3\na.txt\n"
+        );
     }
 
     #[test]
@@ -166,6 +677,8 @@ mod tests {
             let options = Options {
                 file_name: false,
                 line_number,
+                group_separator: false,
+                only_matching: false,
             };
             let mut out = NoColor::new(Vec::new());
             let mut printer = Printer::new(&mut out, options);
@@ -181,6 +694,8 @@ mod tests {
         let options = Options {
             file_name: true,
             line_number: true,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, options);
@@ -197,6 +712,8 @@ mod tests {
             let options = Options {
                 file_name,
                 line_number: true,
+                group_separator: false,
+                only_matching: false,
             };
             let mut out = NoColor::new(Vec::new());
             let mut printer = Printer::new(&mut out, options);
@@ -217,6 +734,8 @@ mod tests {
         let options = Options {
             file_name: false,
             line_number: false,
+            group_separator: false,
+            only_matching: false,
         };
         let mut out = NoColor::new(Vec::new());
         let mut printer = Printer::new(&mut out, options);

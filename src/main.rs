@@ -5,12 +5,11 @@ mod search;
 mod walk;
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::anyhow;
-use termcolor::NoColor;
 
 /// What standard input is called in file-name prefixes and messages, as in
 /// grep.
@@ -66,6 +65,12 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
         anyhow!("invalid glob '{glob}' for {}: {}", err.flag, err.reason)
     })?;
 
+    // The pattern and the globs have been looked at, so a mistake in them is
+    // still reported.
+    if args.selects_nothing() {
+        return Ok(ExitCode::from(1));
+    }
+
     let paths = args.files();
     let options = args.search_options();
     let folder_options = args.search_options_under_a_folder();
@@ -77,8 +82,7 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
         search::Output::Lines => output_file(),
         _ => None,
     };
-    let out = NoColor::new(BufWriter::new(io::stdout().lock()));
-    let mut printer = printer::Printer::new(out, printer_options);
+    let mut printer = printer::Printer::stdout(printer_options, args.coloring());
     let mut selected = false;
     let mut file_failed = false;
     // An error from here is a failure to write the output.
