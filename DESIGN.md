@@ -146,7 +146,10 @@ lines into a `lib.rs`.
   `TERM=dumb` but does not check whether stdout is a terminal.
   `std::io::IsTerminal` does that.
 - **Broken pipes.** `minigrep foo | head` exits quietly. All output goes
-  through one locked writer, and a broken-pipe error ends the run.
+  through one locked writer, and a broken-pipe error ends the run. The exit
+  code is 0, because a line had matched or nothing would have been written.
+  grep is killed by `SIGPIPE` instead, which Rust can only restore through
+  `libc`.
 - **Binary detection.** A NUL byte in the first chunk read marks a file as
   binary.
 - **Line splitting.** `read_until(b'\n', ...)` into a reused buffer. `memchr`

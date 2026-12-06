@@ -1,24 +1,40 @@
 # minigrep features
 
 Everything planned, grouped into stages that are built in this order. An item
-is ticked when it works and its tests pass. Nothing is built yet: the binary
-only prints its name.
+is ticked when it works and its tests pass.
 
 The reasons behind the design are in `DESIGN.md`. Flag names follow grep where
 grep has one.
 
 ## 1. Core search
 
-- [ ] `minigrep PATTERN FILE` prints every line of the file that matches the
+- [x] `minigrep PATTERN FILE` prints every line of the file that matches the
       regex pattern
-- [ ] Lines are printed byte-exact, including lines that are not valid UTF-8
-- [ ] Lines ending in `\n` or `\r\n`, a last line with no line ending, and
+- [x] Lines are printed byte-exact, including lines that are not valid UTF-8
+- [x] Lines ending in `\n` or `\r\n`, a last line with no line ending, and
       empty files are all handled
-- [ ] Exit code 0 when something matched, 1 when nothing matched, 2 on an error
-- [ ] Errors go to stderr and name the file
-- [ ] An invalid pattern is reported on stderr with exit code 2
-- [ ] `--help`, and exit code 2 for wrong usage
-- [ ] A closed output pipe (`minigrep foo file | head`) ends the run quietly
+- [x] Exit code 0 when something matched, 1 when nothing matched, 2 on an error
+- [x] Errors go to stderr and name the file
+- [x] An invalid pattern is reported on stderr with exit code 2
+- [x] `--help`, and exit code 2 for wrong usage
+- [x] A closed output pipe (`minigrep foo file | head`) ends the run quietly,
+      with exit code 0
+- [x] Every error is a single line. A newline or other control character in a
+      file name or pattern is shown escaped
+- [x] Wrong usage is reported in one line that points at `--help`
+- [x] A pattern that is not valid UTF-8, or too big to compile, is reported
+      like any other invalid pattern
+- [x] Output that cannot be written, such as on a full disk, is reported as
+      `write error` with exit code 2
+- [x] The exit code is still 2 when the error message itself cannot be written
+- [x] A flag given more than once is accepted
+- [ ] Closed stdout (`minigrep foo file >&-`) is a write error with exit code
+      2, as in grep. Today the matches are dropped silently and the exit code
+      is 0
+- [ ] `--help` exits 2 when its output cannot be written
+      (`minigrep --help >/dev/full`), as in grep. Today it exits 0
+- [ ] An empty file name (`minigrep foo ""`) is reported as a file that does
+      not exist, as in grep. Today it is reported as wrong usage
 
 ## 2. Inputs and output modes
 
@@ -29,14 +45,14 @@ grep has one.
 - [ ] `-` as a path means standard input
 - [ ] A file that cannot be read is reported on stderr, the other files are
       still searched, and the exit code is 2
-- [ ] `-n` prints line numbers
+- [x] `-n` prints line numbers
 - [ ] `-c` prints the number of matching lines per file
 - [ ] `-l` prints only the names of files that have a match
 - [ ] `-q` prints nothing and only sets the exit code
 
 ## 3. Patterns
 
-- [ ] `-i` ignores case
+- [x] `-i` ignores case
 - [ ] `-F` treats the pattern as a fixed string, not a regex
 - [ ] `-w` matches whole words only
 - [ ] `-v` selects the lines that do not match

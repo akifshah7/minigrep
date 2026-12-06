@@ -2,7 +2,7 @@
 
 A small grep-style search tool in Rust.
 
-Nothing works yet. The plan is to search files for a pattern from the command line, starting simple and growing from there.
+It searches one file for a regex pattern and prints the matching lines, with `-n` for line numbers and `-i` to ignore case. The rest of the plan is in `FEATURES.md`.
 
     cargo run -- PATTERN FILE
 
