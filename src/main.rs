@@ -6,7 +6,7 @@ mod walk;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::anyhow;
@@ -39,10 +39,10 @@ fn report(message: &str) {
     let _ = writeln!(io::stderr(), "minigrep: {message}");
 }
 
-/// Runs the search and gives the exit code. Standard input is searched for the
-/// path `-`, and when no path is given. A file that cannot be read is reported
-/// here and the files after it are still searched. An error that ends the run
-/// comes back as a complete one-line message.
+/// Runs the search and gives the exit code. `walk.rs` says what the paths on
+/// the command line stand for. A file or folder that cannot be read is
+/// reported here and the files after it are still searched. An error that
+/// ends the run comes back as a complete one-line message.
 fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
     let patterns = args.patterns();
     let patterns: Vec<&[u8]> = patterns.iter().map(|p| p.as_encoded_bytes()).collect();
@@ -61,41 +61,59 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
         anyhow!("{message}: {}", err.reason)
     })?;
 
-    let stdin_only = [Path::new("-")];
-    let files = args.files();
-    let paths = if files.is_empty() {
-        &stdin_only[..]
-    } else {
-        &files[..]
-    };
+    let walk = walk::Walk::new(&args.walk_options()).map_err(|err| {
+        let glob = one_line(&err.glob);
+        anyhow!("invalid glob '{glob}' for {}: {}", err.flag, err.reason)
+    })?;
 
+    let paths = args.files();
     let options = args.search_options();
+    let folder_options = args.search_options_under_a_folder();
     let quiet = matches!(options.output, search::Output::Quiet);
+    let mut printer_options = args.printer_options();
+    printer_options.file_name |= walk.only_a_folder(&paths);
+    // Only printed lines can feed a search of the file they are written to.
+    let output_file = match options.output {
+        search::Output::Lines => output_file(),
+        _ => None,
+    };
     let out = NoColor::new(BufWriter::new(io::stdout().lock()));
-    let mut printer = printer::Printer::new(out, args.printer_options());
+    let mut printer = printer::Printer::new(out, printer_options);
     let mut selected = false;
     let mut file_failed = false;
     // An error from here is a failure to write the output.
     let mut search_files = || -> io::Result<()> {
-        for &path in paths {
-            let is_stdin = path.as_os_str() == "-";
-            let name = if is_stdin {
-                Path::new(STDIN_NAME)
-            } else {
-                path
-            };
-            printer.begin_file(name);
-            let found = if is_stdin {
-                search::search(io::stdin().lock(), &matcher, &options, &mut printer)
-            } else {
-                // Failing to open a file counts as failing to read it.
-                File::open(path).map_err(search::Error::Read).and_then(|file| {
-                    search::search(BufReader::new(file), &matcher, &options, &mut printer)
-                })
+        for input in walk.inputs(&paths) {
+            let (name, found) = match input {
+                walk::Input::Stdin => {
+                    let name = PathBuf::from(STDIN_NAME);
+                    printer.begin_file(&name);
+                    let stdin = io::stdin().lock();
+                    (name, search::search(stdin, &matcher, &options, &mut printer))
+                }
+                walk::Input::File { path, named } => {
+                    printer.begin_file(&path);
+                    let options = if named { &options } else { &folder_options };
+                    // Failing to open a file counts as failing to read it.
+                    let file = open(&path, output_file).map_err(search::Error::Read);
+                    let found = file.and_then(|file| {
+                        search::search(BufReader::new(file), &matcher, options, &mut printer)
+                    });
+                    (path, found)
+                }
+                walk::Input::Failed { path, error } => (path, Err(search::Error::Read(error))),
             };
             match found {
                 Ok(found) => {
-                    selected |= found;
+                    if found == search::Found::InBinary {
+                        // In place of the lines, and where they would have
+                        // been. Not a failure: the exit code is that of a
+                        // selected line.
+                        let flushed = printer.flush();
+                        report(&format!("{}: binary file matches", file_name(&name)));
+                        flushed?;
+                    }
+                    selected |= found != search::Found::Nothing;
                     // One selected line settles a quiet run, so the inputs
                     // after this one are not opened.
                     if quiet && selected {
@@ -107,7 +125,7 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
                     // terminal the message comes after them, where the file
                     // would have been.
                     let flushed = printer.flush();
-                    report(&file_error(name, &err));
+                    report(&file_error(&name, &err));
                     file_failed = true;
                     flushed?;
                 }
@@ -140,8 +158,57 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
     })
 }
 
+/// What tells one file from every other: its device and its number there.
+type FileId = (u64, u64);
+
+/// The file standard output goes to, if it goes to a regular file.
+#[cfg(unix)]
+fn output_file() -> Option<FileId> {
+    use std::os::fd::AsFd;
+
+    let stdout = io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let metadata = File::from(stdout).metadata().ok()?;
+    metadata.is_file().then(|| file_id(&metadata))
+}
+
+#[cfg(not(unix))]
+fn output_file() -> Option<FileId> {
+    None
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+
+    (metadata.dev(), metadata.ino())
+}
+
+/// Opens a file to search. The file the output is written to is turned down,
+/// as in grep: the lines found in it would be written to it and found again,
+/// until the disk is full.
+fn open(path: &Path, output_file: Option<FileId>) -> io::Result<File> {
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    if let Some(output_file) = output_file {
+        if file_id(&file.metadata()?) == output_file {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "input file is also the output",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = output_file;
+    Ok(file)
+}
+
 fn file_error(path: &Path, err: &io::Error) -> String {
-    format!("{}: {}", one_line(&path.to_string_lossy()), reason(err))
+    format!("{}: {}", file_name(path), reason(err))
+}
+
+/// The name of an input as it is shown in a message.
+fn file_name(path: &Path) -> String {
+    one_line(&path.to_string_lossy())
 }
 
 fn write_error(err: &io::Error) -> anyhow::Error {

@@ -4,6 +4,137 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### Searching folders (2026-12-06)
+
+Stage 4 of `FEATURES.md`, with the file-name globs brought forward from
+stage 7. What is still open is listed there.
+
+#### Added
+
+- `-r` / `--recursive` searches the files under a folder given as a path, to
+  any depth: `minigrep -r fish notes` prints `notes/a.txt:one fish` and
+  `notes/2024/b.txt:red fish`. Without `-r` a folder is still reported as
+  `Is a directory`.
+- `-r` with no path searches the working directory, as in grep, and standard
+  input is not read. The paths are printed without `./`, as in
+  `a.txt:one fish`.
+- Under a folder the files are searched in file-name order, so the output is
+  the same on every run and every file system. The names are compared as
+  bytes, one folder at a time: capitals come before small letters, and the
+  files in a folder `b` come where `b` does among its neighbours, before
+  `b.txt`.
+- Files, folders and `-` can be mixed, and are searched in the order given. A
+  path that is not a folder is searched with `-r` as it is without.
+- Each line from a folder is prefixed with the path of its file, also when
+  the folder is the only path and holds one file. The path is the folder as
+  it was given with the way down to the file added: `./notes/a.txt` for
+  `./notes`.
+- A folder that cannot be read is reported like a file that cannot be read,
+  as in `minigrep: notes/private: Permission denied`. The rest of the tree is
+  searched and the exit code is 2.
+- `-n`, `-i`, `-v`, `-c`, `-l`, `-q`, `-F` and `-e` work under a folder as
+  they do for files. `-c` prints a count for each file that is searched and
+  none for the folder, and `-q` ends the walk at the first selected line.
+
+What a folder search leaves out. In each case a file that is named on the
+command line is searched all the same, and nothing is printed for a file
+that is left out, in any mode:
+
+- Hidden files and folders: the ones whose name starts with a dot, such as
+  `.git` and `.env`. A hidden folder is not read at all. `--hidden` makes
+  `-r` search them too. `minigrep -r fish .git` searches `.git` without it,
+  and leaves out the hidden entries under it.
+- Binary files, which are passed over without a message. `--binary` makes
+  `-r` search them and report the ones that match as `binary file matches`,
+  as it does for a file that is named. A file that turns binary after its
+  first chunk is searched up to its first line with a NUL in it, and the
+  lines selected before that are printed.
+- Files that the globs leave out. `--include GLOB` searches only the files
+  whose name matches, as in `--include '*.rs'`, and `--exclude GLOB` leaves
+  out the ones whose name does, as in `--exclude '*.lock'`. Both can be
+  given several times and together. A file is searched when its name
+  matches at least one `--include`, if there is any, and no `--exclude`, in
+  whatever order the flags come.
+- Symlinks. One that is named on the command line is followed, to a file or
+  to a folder. One that is found under a folder is not, as in `grep -r`.
+- FIFOs, sockets and devices, since reading one can block for ever.
+
+Git-ignored files are searched, and so is build output in a folder such as
+`target`, which is not hidden. Without `-r`, `--hidden`, `--binary`,
+`--include` and `--exclude` change nothing.
+
+About the globs:
+
+- A glob is tried on the name of a file, not on its path, and has to match
+  the whole name. It is not tried on folders: a folder is gone into whatever
+  its name is.
+- `*` is any run of characters, `?` any one byte, `[abc]` and `[a-z]` a
+  class, `[!abc]` its opposite, and `{rs,toml}` a choice. A backslash makes
+  the next character stand for itself. Capitals and small letters are told
+  apart.
+- A glob that cannot be used ends the run with exit code 2 before any input
+  is read:
+  `minigrep: invalid glob '[ab' for --include: unclosed character class; missing ']'`.
+  An empty glob and a glob with a `/` in it are turned down in the same way,
+  since neither can match the name of a file.
+
+Documents and tests:
+
+- A `Searching folders` section in `DESIGN.md`, with parts on the order,
+  hidden files, file-name globs and symlinks, and a `Binary files` section.
+  Each sets out what was decided, why, and where it differs from grep.
+- End-to-end tests for folder search in `tests/cli/walk.rs`, and for binary
+  files in `bytes.rs`. Unit tests for the globs in `walk.rs`, for binary
+  input in `search.rs` and for the new flags in `cli.rs`.
+
+#### Changed
+
+- The lines of a binary file are no longer printed. Before, a line that
+  matched was printed with the bytes it has, which put the contents of
+  programs and object files on the terminal. For a file that is named, or
+  standard input, one line on stderr now stands in for them, as in grep:
+  `minigrep: target/debug/minigrep: binary file matches`. It is written
+  after the lines of the files before it. The exit code is 0, as for any
+  match, and the files after it are searched as before.
+- A file is binary when it has a NUL byte. One in the first chunk read, which
+  for a file is its first 8 KiB, makes the whole file binary. After that the
+  file is text up to the first line with a NUL in it: the lines selected
+  before that line are printed, and none from it on. A line with a NUL in it
+  is never printed.
+- Bytes that are not valid UTF-8 do not make a file binary. Text in another
+  encoding is found and printed as before.
+- A binary file with no selected line prints nothing and is no match. With
+  `-v` the message means that the file has a line that does not match.
+- `-c`, `-l` and `-q` count, name and test a binary file that is named like
+  any other file, with no message.
+- Four things in `DESIGN.md` and `FEATURES.md` were settled or turned
+  round. A folder is searched with `-r`, as in grep, where the plan was to
+  search it whenever it was named. Hidden files are left out unless
+  `--hidden` is given, where the plan was to search them and have a flag to
+  leave them out. The two questions under `Not decided yet`, symlinks and
+  binary files, are answered. And the include and exclude globs moved from
+  stage 7 to stage 4.
+- `walk.rs` is no longer empty. It is a `Walk`, built once from its options,
+  which can fail on a glob. It says what each path on the command line
+  stands for, also `-` and no path at all, and of each file whether it was
+  named or found under a folder. It uses `walkdir` for the walking and the
+  `ignore` crate for the globs.
+- `search()` in `search.rs` now says whether it found nothing, a selected
+  line, or a selected line in binary input, and takes what to do about
+  binary input as an option.
+- `--help` lists the new flags, and says of `[FILE]` that folders can be
+  given with `-r`.
+
+#### Fixed
+
+- A file that the output was being written to was searched like any other, so
+  `minigrep fish a.txt found.txt > found.txt` found its own output in
+  `found.txt` and wrote it there again until the disk was full. `-r` makes
+  that easy to run into, as in `minigrep -r fish . > found.txt`. Such a file
+  is now left out and reported as
+  `minigrep: found.txt: input file is also the output`, with exit code 2, as
+  in grep. With `-c`, `-l` and `-q` it is still searched. Unix only.
+
 ### Patterns (2026-12-06)
 
 Stage 3 of `FEATURES.md`, apart from `-w`. `-i` and `-v` were there already.

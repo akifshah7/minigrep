@@ -7,7 +7,7 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Parser};
 
-use crate::{matcher, printer, search};
+use crate::{matcher, printer, search, walk};
 
 /// Search files or standard input for lines that match a regex pattern.
 #[derive(Debug, Parser)]
@@ -31,8 +31,8 @@ pub struct Args {
     #[arg(value_name = "PATTERN", required_unless_present = "regexp")]
     pattern: Option<OsString>,
 
-    /// Files to search, in the order given. With no file, or for `-`,
-    /// standard input is searched
+    /// Files to search, in the order given, and folders with `-r`. For `-`,
+    /// and with no file unless `-r` is given, standard input is searched
     // clap's parser for paths turns an empty name down as wrong usage. Taken
     // as it is, the name reaches the search and is reported as a file that
     // does not exist, with the other files still searched.
@@ -41,6 +41,12 @@ pub struct Args {
         value_parser = OsStringValueParser::new().map(PathBuf::from)
     )]
     paths: Vec<PathBuf>,
+
+    /// With `-r`, search the binary files found under a folder too, and
+    /// report the ones that match as `binary file matches`. One that is
+    /// given as a file is always searched
+    #[arg(long)]
+    pub binary: bool,
 
     /// Print only the number of selected lines in each file
     #[arg(short = 'c', long)]
@@ -58,13 +64,31 @@ pub struct Args {
     )]
     regexp: Vec<OsString>,
 
+    /// With `-r`, leave out the files under a folder whose name matches
+    /// GLOB, as in `--exclude '*.lock'`. Can be given several times. A file
+    /// that both `--include` and `--exclude` match is left out
+    #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
+    exclude: Vec<String>,
+
     /// Take the pattern as plain text, not as a regex
     #[arg(short = 'F', long)]
     pub fixed_strings: bool,
 
+    /// With `-r`, search hidden files and folders too: the ones whose name
+    /// starts with a dot. One that is given as a file is always searched
+    #[arg(long)]
+    pub hidden: bool,
+
     /// Ignore case when matching
     #[arg(short = 'i', long)]
     pub ignore_case: bool,
+
+    /// With `-r`, search only the files under a folder whose name matches
+    /// GLOB, as in `--include '*.rs'`. Can be given several times, and a
+    /// name that matches any of the globs will do. One that is given as a
+    /// file is always searched
+    #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
+    include: Vec<String>,
 
     /// Print only the names of the files that have a selected line
     #[arg(short = 'l', long)]
@@ -77,6 +101,13 @@ pub struct Args {
     /// Print nothing; only set the exit code
     #[arg(short = 'q', long, visible_alias = "silent")]
     pub quiet: bool,
+
+    /// Search the files under each folder given, in file-name order, and
+    /// under the working directory when no file is given. Hidden files and
+    /// folders and binary files are left out, and symlinks found in a folder
+    /// are not followed
+    #[arg(short = 'r', long)]
+    pub recursive: bool,
 
     /// Select the lines that do not match
     #[arg(short = 'v', long)]
@@ -134,13 +165,38 @@ impl Args {
         search::Options {
             output,
             invert: self.invert_match,
+            binary: search::Binary::Report,
+        }
+    }
+
+    /// The options for a file that was not named, but found under a folder.
+    /// They differ in what is done about a binary file.
+    pub fn search_options_under_a_folder(&self) -> search::Options {
+        let binary = if self.binary {
+            search::Binary::Report
+        } else {
+            search::Binary::Skip
+        };
+        search::Options {
+            binary,
+            ..self.search_options()
+        }
+    }
+
+    pub fn walk_options(&self) -> walk::Options {
+        walk::Options {
+            recursive: self.recursive,
+            hidden: self.hidden,
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
         }
     }
 
     pub fn printer_options(&self) -> printer::Options {
         printer::Options {
             // As in grep, this goes by how many files were named, not by how
-            // many of them could be read.
+            // many of them could be read. `main.rs` turns it on for a folder,
+            // which only the file system can tell from a file.
             file_name: self.files().len() > 1,
             line_number: self.line_number,
         }
@@ -355,6 +411,118 @@ mod tests {
     }
 
     #[test]
+    fn recursive_is_off_unless_asked_for() {
+        let args = Args::try_parse_from(["minigrep", "foo", "folder"]).unwrap();
+        assert!(!args.walk_options().recursive);
+        for flags in [&["-r"][..], &["--recursive"], &["-rn"], &["-ir"], &["-r", "-r"]] {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "folder"]);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(args.walk_options().recursive, "{flags:?}");
+            assert!(!args.walk_options().hidden, "{flags:?}");
+            assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+            assert_eq!(args.files(), [PathBuf::from("folder")], "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_is_off_unless_asked_for_and_does_not_turn_recursive_on() {
+        let args = Args::try_parse_from(["minigrep", "-r", "foo", ".git"]).unwrap();
+        assert!(!args.walk_options().hidden);
+        assert_eq!(args.files(), [PathBuf::from(".git")]);
+
+        let args = Args::try_parse_from(["minigrep", "-r", "--hidden", "foo"]).unwrap();
+        assert!(args.walk_options().hidden);
+        assert!(args.walk_options().recursive);
+
+        let args = Args::try_parse_from(["minigrep", "foo", "a", "--hidden", "--hidden"]).unwrap();
+        assert!(args.walk_options().hidden);
+        assert!(!args.walk_options().recursive);
+        assert_eq!(args.files(), [PathBuf::from("a")]);
+    }
+
+    #[test]
+    fn binary_files_are_reported_when_named_and_skipped_under_a_folder() {
+        use crate::search::Binary;
+
+        let args = Args::try_parse_from(["minigrep", "-r", "foo", "a"]).unwrap();
+        assert!(matches!(args.search_options().binary, Binary::Report));
+        let under_a_folder = args.search_options_under_a_folder();
+        assert!(matches!(under_a_folder.binary, Binary::Skip));
+
+        let args = Args::try_parse_from(["minigrep", "-r", "--binary", "foo", "a"]).unwrap();
+        assert!(matches!(args.search_options().binary, Binary::Report));
+        let under_a_folder = args.search_options_under_a_folder();
+        assert!(matches!(under_a_folder.binary, Binary::Report));
+    }
+
+    #[test]
+    fn options_under_a_folder_differ_only_in_binary_files() {
+        let args = Args::try_parse_from(["minigrep", "-rvc", "foo", "a"]).unwrap();
+        let under_a_folder = args.search_options_under_a_folder();
+        assert!(matches!(under_a_folder.output, Output::Count));
+        assert!(under_a_folder.invert);
+
+        let args = Args::try_parse_from(["minigrep", "-rlq", "--binary", "foo"]).unwrap();
+        let under_a_folder = args.search_options_under_a_folder();
+        assert!(matches!(under_a_folder.output, Output::Quiet));
+        assert!(!under_a_folder.invert);
+    }
+
+    #[test]
+    fn include_and_exclude_are_empty_unless_given() {
+        let args = Args::try_parse_from(["minigrep", "-r", "foo", "a"]).unwrap();
+        assert!(args.walk_options().include.is_empty());
+        assert!(args.walk_options().exclude.is_empty());
+    }
+
+    #[test]
+    fn include_and_exclude_keep_every_glob_they_are_given() {
+        let argv = [
+            "minigrep",
+            "-r",
+            "--include",
+            "*.rs",
+            "--exclude=*.lock",
+            "foo",
+            "--include=*.toml",
+            "a",
+            "--exclude",
+            "test_*",
+            "--include",
+            "*.rs",
+        ];
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.walk_options().include, ["*.rs", "*.toml", "*.rs"]);
+        assert_eq!(args.walk_options().exclude, ["*.lock", "test_*"]);
+        assert_eq!(args.patterns(), ["foo"]);
+        assert_eq!(args.files(), [PathBuf::from("a")]);
+    }
+
+    #[test]
+    fn include_and_exclude_take_a_glob_that_starts_with_a_dash_after_an_equals_sign() {
+        let args = Args::try_parse_from(["minigrep", "--exclude=-x*", "--include=-*", "foo"]);
+        let args = args.unwrap();
+        assert_eq!(args.walk_options().include, ["-*"]);
+        assert_eq!(args.walk_options().exclude, ["-x*"]);
+    }
+
+    #[test]
+    fn recursive_leaves_the_pattern_and_the_files_as_they_are() {
+        let args = Args::try_parse_from(["minigrep", "-r", "foo"]).unwrap();
+        assert_eq!(args.patterns(), ["foo"]);
+        assert!(args.files().is_empty());
+
+        let args = Args::try_parse_from(["minigrep", "foo", "a", "-r", "-", "b"]).unwrap();
+        assert!(args.recursive);
+        assert_eq!(args.files(), ["a", "-", "b"].map(PathBuf::from));
+
+        let args = Args::try_parse_from(["minigrep", "-re", "foo", "a"]).unwrap();
+        assert!(args.recursive);
+        assert_eq!(args.patterns(), ["foo"]);
+        assert_eq!(args.files(), [PathBuf::from("a")]);
+    }
+
+    #[test]
     fn files_with_matches_reaches_the_search_options() {
         for flag in ["-l", "--files-with-matches"] {
             let args = Args::try_parse_from(["minigrep", flag, "foo", "a.txt"]).unwrap();
@@ -395,8 +563,8 @@ mod tests {
     #[test]
     fn a_repeated_flag_is_accepted() {
         let flags = [
-            "-i", "-n", "-c", "-v", "-l", "-q", "-F", "-i", "-nn", "-cc", "-vv", "-ll", "-qq",
-            "-FF",
+            "-i", "-n", "-c", "-v", "-l", "-q", "-F", "-r", "-i", "-nn", "-cc", "-vv", "-ll",
+            "-qq", "-FF", "-rr",
         ];
         let argv = ["minigrep"].iter().chain(&flags).chain(&["foo", "a.txt"]);
         let args = Args::try_parse_from(argv).unwrap();
@@ -407,6 +575,7 @@ mod tests {
         assert!(args.ignore_case);
         assert!(args.line_number);
         assert!(args.fixed_strings);
+        assert!(args.recursive);
     }
 
     #[test]
@@ -422,6 +591,10 @@ mod tests {
             (
                 &["-e", "foo", "a.txt", "-e"],
                 "a value is required for '--regexp <PATTERN>' but none was supplied",
+            ),
+            (
+                &["--include", "foo", "a.txt", "--exclude"],
+                "a value is required for '--exclude <GLOB>' but none was supplied",
             ),
             (
                 &["--ignore-cas", "foo", "a.txt"],

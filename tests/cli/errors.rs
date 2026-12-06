@@ -82,6 +82,43 @@ fn empty_file_name_is_reported_as_a_missing_file() {
         .stderr("minigrep: : No such file or directory\n");
 }
 
+// As in grep. Only printed lines are held back: a count or a file name
+// written to the file cannot be found in it again and again.
+#[test]
+#[cfg(unix)]
+fn file_that_the_output_goes_to_is_reported_and_not_searched() {
+    use crate::util::minigrep_std;
+
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    let out = dir.path().join("out.txt");
+    let reported = "minigrep: out.txt: input file is also the output\n";
+    let cases: [(&[&str], &str, &str, i32); 5] = [
+        (&[], "a.txt:one fish\n", reported, 2),
+        (&["-n"], "a.txt:1:one fish\n", reported, 2),
+        (&["-v"], "", reported, 2),
+        (&["-c"], "a.txt:1\nout.txt:1\n", "", 0),
+        (&["-l"], "a.txt\nout.txt\n", "", 0),
+    ];
+    for (flags, written, stderr, code) in cases {
+        fs::write(&out, "old fish\n").unwrap();
+        let stdout = fs::OpenOptions::new().append(true).open(&out).unwrap();
+        let output = minigrep_std(&dir)
+            .args(flags)
+            .args(["fish", "a.txt", "out.txt"])
+            .stdout(stdout)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{flags:?}");
+        assert_eq!(output.status.code(), Some(code), "{flags:?}");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            format!("old fish\n{written}"),
+            "{flags:?}"
+        );
+    }
+}
+
 /// The files that cannot be read, with the reason each is reported with:
 /// one that does not exist, one without read permission, a folder, and an
 /// empty name. The files are created in `dir`.
@@ -242,6 +279,42 @@ fn message_about_a_file_comes_after_the_lines_of_the_files_before_it() {
          minigrep: missing.txt: No such file or directory\n\
          b.txt:red fish\n"
     );
+}
+
+// Before any input is read, like an invalid pattern, and with `-r` or
+// without.
+#[test]
+fn invalid_glob_is_named_with_its_flag_and_the_reason() {
+    let dir = dir();
+    fs::create_dir(dir.path().join("tree")).unwrap();
+    fs::write(dir.path().join("tree/a.txt"), "one fish\n").unwrap();
+    let no_slash = "a glob is tried on the name of a file, which has no '/'";
+    let cases = [
+        ("--include=[ab", "'[ab' for --include: unclosed character class; missing ']'"),
+        ("--exclude=[ab", "'[ab' for --exclude: unclosed character class; missing ']'"),
+        ("--include=", "'' for --include: an empty glob matches no file name"),
+        ("--exclude=src/*.rs", &format!("'src/*.rs' for --exclude: {no_slash}")),
+        ("--include=a\n[", "'a\\n[' for --include: unclosed character class; missing ']'"),
+    ];
+    for (flag, problem) in cases {
+        for paths in [&["-r", "tree"][..], &["tree/a.txt"], &["missing.txt"], &[]] {
+            minigrep(&dir)
+                .args(["fish", flag])
+                .args(paths)
+                .write_stdin("piped fish\n")
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(format!("minigrep: invalid glob {problem}\n"));
+        }
+    }
+    // The pattern is looked at first.
+    minigrep(&dir)
+        .args(["fi(sh", "--include=[ab", "-r", "tree"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr("minigrep: invalid pattern 'fi(sh' at character 3: unclosed group\n");
 }
 
 #[test]

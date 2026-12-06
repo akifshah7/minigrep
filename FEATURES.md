@@ -105,16 +105,64 @@ grep has one.
 
 ## 4. Searching folders
 
-- [ ] A folder given as a path is searched recursively, with no `-r` flag
-- [ ] Every file is searched, including hidden files
-- [ ] Files are visited in file-name order within each folder
-- [ ] File and folder paths can be mixed, and are searched in the order given
-- [ ] Each line is prefixed with its file path
-- [ ] A file or folder that cannot be read is reported on stderr, the search
+- [x] `-r` searches the files under a folder given as a path, to any depth.
+      Without `-r` a folder is reported as `Is a directory`, as in grep
+- [x] `-r` with no path searches the working directory, as in grep, and the
+      paths are printed without `./`
+- [x] Hidden files and folders, the ones whose name starts with a dot, are
+      left out of a folder search, and a hidden folder is not read
+- [x] `--hidden` makes a folder search take hidden files and folders in
+- [x] A hidden file or folder named on the command line is searched without
+      `--hidden`
+- [x] Every other file is searched, including git-ignored files
+- [x] `--include GLOB` searches only the files under a folder whose name
+      matches, and `--exclude GLOB` leaves out the ones whose name does.
+      Both can be given several times and together, and a file that both
+      match is left out
+- [x] A file named on the command line is searched whatever the globs say
+- [x] A glob that cannot be used is reported on stderr with exit code 2
+      before any input is read. So are an empty glob and one with a `/`
+- [ ] `--exclude-dir GLOB` leaves out the folders whose name matches, as in
+      grep. Today a glob is tried on files only, so a folder such as
+      `target` cannot be left out by name
+- [ ] `?` in a glob matches one character, as in grep. Today it matches one
+      byte, so `caf?.txt` does not match `café.txt` and `caf??.txt` does
+- [ ] A glob can hold bytes that are not valid UTF-8. Today such a glob is
+      turned down as wrong usage
+- [x] Files are visited in file-name order within each folder, with the names
+      compared as bytes
+- [x] File and folder paths can be mixed, and are searched in the order given
+- [x] Each line is prefixed with its file path, also when the folder holds
+      one file. The path is the folder as it was given with the way down to
+      the file added
+- [x] A file or folder that cannot be read is reported on stderr, the search
       continues, and the exit code is 2
-- [ ] Binary files are detected by a NUL byte in the first chunk read (what is
-      printed for them is not decided yet)
-- [ ] Symlinks during folder search (follow or not is not decided yet)
+- [x] Binary files are detected by a NUL byte: one in the first chunk read
+      makes the whole file binary, and one in a later line makes it binary
+      from that line on
+- [x] The lines of a binary file are not printed. If one is selected, stderr
+      gets `minigrep: PATH: binary file matches` in their place and the exit
+      code is 0, as in grep. `-c`, `-l` and `-q` are not changed by it
+- [x] A binary file found under a folder is passed over without a message.
+      It is not searched in any mode, and gets no count with `-c`
+- [x] `--binary` makes a folder search take binary files in, and report the
+      ones that match
+- [x] A binary file named on the command line is searched and reported with
+      `-r` as without
+- [ ] `-a` searches a binary file as text, as in grep. Today the lines of a
+      text file with a stray NUL in it cannot be printed
+- [ ] A file of bytes that are not text is taken as binary also when it has
+      no NUL, such as a short compressed file. Today it is taken as text,
+      and a line of it that matches is printed as it is
+- [x] A symlink named on the command line is followed. A symlink found under
+      a folder is not followed and nothing is printed for it, as in `grep -r`
+- [x] A FIFO, socket or device found under a folder is not read
+- [x] The file the output is written to is not searched when lines are
+      printed. It is reported as `input file is also the output` with exit
+      code 2, as in grep (`minigrep -r foo . > found.txt`). Unix only
+- [ ] Standard input that is also the output (`minigrep foo < f >> f`) is
+      reported in the same way, as in grep. Today it is searched, and the
+      lines written to the file are found again until the disk is full
 
 ## 5. Context and colour
 
@@ -150,8 +198,6 @@ measurement shows they help.
 - [ ] The folder walker moves from `walkdir` to `ignore`, with the folder
       tests passing unchanged
 - [ ] An opt-in flag to respect `.gitignore`, `.ignore` and git's exclude files
-- [ ] An opt-in flag to skip hidden files
-- [ ] Include and exclude globs for file names
 - [ ] File-type filters
 - [ ] Truncating very long lines in the output
 - [ ] Column number of the first match on a line
