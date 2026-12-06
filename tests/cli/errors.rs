@@ -245,27 +245,167 @@ fn message_about_a_file_comes_after_the_lines_of_the_files_before_it() {
 }
 
 #[test]
-fn invalid_pattern_is_named_with_the_reason() {
+fn invalid_pattern_is_named_with_the_place_and_the_reason() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
-    minigrep(&dir)
-        .args(["fi(sh", "a.txt"])
-        .assert()
-        .code(2)
-        .stdout("")
-        .stderr("minigrep: invalid pattern 'fi(sh': unclosed group\n");
+    let cases = [
+        ("a(", "'a(' at character 2: unclosed group"),
+        ("[abc", "'[abc' at character 1: unclosed character class"),
+        ("a{2", "'a{2' at characters 2-3: unclosed counted repetition"),
+        (r"\1", r"'\1' at characters 1-2: backreferences are not supported"),
+        ("fi(sh", "'fi(sh' at character 3: unclosed group"),
+        ("(?i", "'(?i' at the end: expected flag but got end of regex"),
+    ];
+    for (pattern, message) in cases {
+        minigrep(&dir)
+            .args([pattern, "a.txt"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!("minigrep: invalid pattern {message}\n"));
+    }
 }
 
 #[test]
-fn invalid_pattern_with_a_newline_stays_on_one_line() {
+fn invalid_pattern_is_reported_without_reading_any_input() {
+    let dir = dir();
+    for flags in [&[][..], &["-i"], &["-v"], &["-c"], &["-l"], &["-q"], &["-n"]] {
+        minigrep(&dir)
+            .args(flags)
+            .args(["a(", "missing.txt", "-"])
+            .write_stdin("a(\n")
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr("minigrep: invalid pattern 'a(' at character 2: unclosed group\n");
+    }
+}
+
+#[test]
+fn invalid_pattern_with_a_control_character_stays_on_one_line() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
     minigrep(&dir)
-        .args(["fi\n(sh", "a.txt"])
+        .args(["fi\t\r(sh", "a.txt"])
         .assert()
         .code(2)
         .stdout("")
-        .stderr("minigrep: invalid pattern 'fi\\n(sh': unclosed group\n");
+        .stderr("minigrep: invalid pattern 'fi\\t\\r(sh' at character 5: unclosed group\n");
+}
+
+#[test]
+fn invalid_pattern_among_several_is_named_with_its_line_and_the_place() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    let cases = [
+        ("fish\nbi(rd\ncat", "'bi(rd' on line 2 at character 3: unclosed group"),
+        ("fi(sh\nbi(rd", "'fi(sh' on line 1 at character 3: unclosed group"),
+        ("fish\n\n[abc", "'[abc' on line 3 at character 1: unclosed character class"),
+        ("fish\n(?i", "'(?i' on line 2 at the end: expected flag but got end of regex"),
+        (
+            "fish\na{1000}{1000}{1000}",
+            "'a{1000}{1000}{1000}' on line 2: the compiled regex is larger than 10485760 bytes",
+        ),
+    ];
+    for (patterns, message) in cases {
+        minigrep(&dir)
+            .args([patterns, "a.txt"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!("minigrep: invalid pattern {message}\n"));
+    }
+}
+
+#[test]
+fn invalid_pattern_among_several_e_is_named_with_which_e_it_is() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["-e", "fi(sh", "-e", "bird"],
+            "'fi(sh' in the 1st -e at character 3: unclosed group",
+        ),
+        (
+            &["-e", "fish", "-e", "bi(rd"],
+            "'bi(rd' in the 2nd -e at character 3: unclosed group",
+        ),
+        (
+            &["-e", "fish", "-e", "bird", "-e", "[abc"],
+            "'[abc' in the 3rd -e at character 1: unclosed character class",
+        ),
+        (
+            &["-e", "fish", "-e", "bird\nc(at", "-e", "dog"],
+            "'c(at' in the 2nd -e on line 2 at character 2: unclosed group",
+        ),
+        (
+            &["-e", "a(", "-e", "b("],
+            "'a(' in the 1st -e at character 2: unclosed group",
+        ),
+        (
+            &["-e", "fish", "-e", "a{1000}{1000}{1000}"],
+            "'a{1000}{1000}{1000}' in the 2nd -e: \
+             the compiled regex is larger than 10485760 bytes",
+        ),
+        // One `-e` needs no number.
+        (&["-e", "fi(sh"], "'fi(sh' at character 3: unclosed group"),
+        (
+            &["-e", "fish\nbi(rd"],
+            "'bi(rd' on line 2 at character 3: unclosed group",
+        ),
+    ];
+    for &(args, message) in cases {
+        minigrep(&dir)
+            .args(args)
+            .arg("a.txt")
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!("minigrep: invalid pattern {message}\n"));
+    }
+}
+
+#[test]
+fn which_e_is_said_the_way_it_is_spoken() {
+    let dir = dir();
+    let cases = [
+        (4, "4th"),
+        (11, "11th"),
+        (12, "12th"),
+        (13, "13th"),
+        (21, "21st"),
+        (22, "22nd"),
+        (23, "23rd"),
+        (101, "101st"),
+        (111, "111th"),
+    ];
+    for (number, said) in cases {
+        let mut cmd = minigrep(&dir);
+        for _ in 1..number {
+            cmd.args(["-e", "fish"]);
+        }
+        cmd.args(["-e", "a("])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!(
+                "minigrep: invalid pattern 'a(' in the {said} -e at character 2: unclosed group\n"
+            ));
+    }
+}
+
+#[test]
+fn e_without_a_pattern_is_one_line_that_points_at_help() {
+    let dir = dir();
+    minigrep(&dir)
+        .args(["-e", "fish", "a.txt", "-e"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            "minigrep: a value is required for '--regexp <PATTERN>' but none was supplied; \
+             try 'minigrep --help'\n",
+        );
 }
 
 #[test]
@@ -297,7 +437,7 @@ fn pattern_that_is_not_utf8_is_named() {
         .assert()
         .code(2)
         .stdout("")
-        .stderr("minigrep: invalid pattern 'fi\u{fffd}sh': not valid UTF-8\n");
+        .stderr("minigrep: invalid pattern 'fi\u{fffd}sh' at character 3: not valid UTF-8\n");
 }
 
 #[test]

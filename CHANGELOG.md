@@ -4,6 +4,86 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### Patterns (2026-12-06)
+
+Stage 3 of `FEATURES.md`, apart from `-w`. `-i` and `-v` were there already.
+
+#### Added
+
+- `-F` / `--fixed-strings` takes the pattern as plain text, not as a regex.
+  Every character stands for itself, so `minigrep -F 'a.b'` finds `a.b` and
+  not `axb`, and `foo(` or a lone `*`, which are not valid regexes, are
+  searched for as they are written. The text can be anywhere on the line.
+- With `-F` the pattern can hold bytes that are not valid UTF-8, and they are
+  searched for as they are, so text in another encoding can be found. Without
+  `-F` such a pattern is still an invalid pattern.
+- `-e PATTERN` / `--regexp PATTERN` gives a pattern, and can be given several
+  times: `minigrep -e fish -e cat a.txt` finds the lines with `fish` or
+  `cat`.
+- With `-e`, every argument that is not an option is a file, as in grep, so
+  the usage is `minigrep [OPTIONS] -e <PATTERN>... [FILE]...`. With no file,
+  standard input is searched.
+- `-e` takes a pattern that starts with `-`: `minigrep -e -x a.txt` searches
+  for `-x`. Without `-e` that is still written `minigrep -- -x a.txt`.
+- `-F`, `-e` and patterns on several lines work together and with every
+  other flag: `-i` ignores case in each pattern, `-v` selects the lines that
+  match none of them, and `-n`, `-c`, `-l` and `-q` behave as they do for one
+  regex.
+- A `Pattern syntax` section in `DESIGN.md`. It sets out the parts of the
+  regex syntax minigrep counts on (wildcard, repetition, anchors, character
+  classes, alternation and groups) and where they differ from `grep -E`, and
+  has a part each on several patterns, invalid patterns and plain text with
+  `-F`. Backreferences and look-around are listed as things minigrep won't
+  do.
+- Unit tests in `matcher.rs`: a table of cases for each part of the pattern
+  syntax, what `.` and classes match on a line that is not valid UTF-8, the
+  place and reason for each kind of invalid pattern, several patterns, and
+  plain text. More unit tests in `cli.rs` and `search.rs`.
+- End-to-end tests: one for each part of the pattern syntax in `basic.rs`,
+  `-F` and `-e` in `flags.rs`, pattern errors in `errors.rs`, and patterns
+  and lines that are not valid UTF-8 in `bytes.rs`.
+
+#### Changed
+
+- A newline in the pattern now separates several patterns, as in grep. Each
+  line of the argument is a pattern of its own, and a line of input is
+  selected when it matches any one of them, so
+  `minigrep "$(printf 'fish\ncat')" a.txt` finds the lines with `fish` or
+  `cat`. It is the same with `-F` and inside the value of an `-e`. Before,
+  such a pattern was accepted and matched nothing.
+- As in grep, an empty line is the empty pattern and matches every line, so a
+  pattern that ends in a newline selects everything.
+- The message for an invalid pattern now says where the mistake is, between
+  the pattern and the reason. It is still one line after `minigrep: `, with
+  exit code 2:
+  `invalid pattern 'a(' at character 2: unclosed group`,
+  `invalid pattern '[abc' at character 1: unclosed character class`,
+  `invalid pattern 'a{2' at characters 2-3: unclosed counted repetition`,
+  `invalid pattern '\1' at characters 1-2: backreferences are not supported`.
+  The place counts characters of the pattern from 1. A mistake that covers
+  several characters is given as a range, and `at the end` means that
+  something is missing after the last character.
+- When there are several patterns, the message shows only the one that is
+  wrong, and says which `-e` it is in and which line of that argument:
+  `invalid pattern 'ba(r' on line 2 at character 3: unclosed group`,
+  `invalid pattern 'ba(r' in the 2nd -e at character 3: unclosed group`,
+  `invalid pattern 'ba(r' in the 2nd -e on line 3 at character 3: ...`.
+  Before, a pattern with a newline was shown whole, with the newline
+  escaped.
+- A pattern that is not valid UTF-8 is reported with the place of its first
+  such byte, as in `at character 3: not valid UTF-8` for the bytes
+  `fi\xffsh`. A pattern that is too big to compile is reported as before,
+  with no place.
+- `--help` shows both forms of the usage, and says of `<PATTERN>` that it is
+  a regex, or plain text with `-F`, and what a newline in it does.
+
+#### Fixed
+
+- A `\r` at the very end of a file, with no `\n` after it, was taken off the
+  line before matching as if it were a line ending, so `fish$` matched
+  `one fish\r` and `fish\r$` did not. It is now part of the line, like a `\r`
+  anywhere else that is not followed by `\n`.
+
 ### Inputs and output modes (2026-12-06)
 
 Stage 2 of `FEATURES.md`, and `-v` from stage 3.

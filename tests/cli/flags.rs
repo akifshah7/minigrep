@@ -202,6 +202,268 @@ fn v_exits_1_when_every_line_matches() {
 }
 
 #[test]
+fn fixed_strings_takes_the_pattern_as_plain_text() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "a.b\naxb\nfoo(bar)\nfoo\n2 * 3\n").unwrap();
+    let cases = [("a.b", "a.b\n"), ("foo(", "foo(bar)\n"), ("*", "2 * 3\n")];
+    for flag in ["-F", "--fixed-strings"] {
+        for (pattern, expected) in cases {
+            minigrep(&dir)
+                .args([flag, pattern, "a.txt"])
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr("");
+        }
+    }
+    // Without the flag the dot is a wildcard, and the other two are not
+    // valid patterns.
+    minigrep(&dir)
+        .args(["a.b", "a.txt"])
+        .assert()
+        .success()
+        .stdout("a.b\naxb\n");
+    for pattern in ["foo(", "*"] {
+        minigrep(&dir).args([pattern, "a.txt"]).assert().code(2);
+    }
+}
+
+#[test]
+fn fixed_strings_exits_1_when_the_text_is_on_no_line() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "axb\nfoo\n").unwrap();
+    for pattern in ["a.b", "foo(", "*", "^", "$"] {
+        minigrep(&dir)
+            .args(["-F", pattern, "a.txt"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("");
+    }
+}
+
+#[test]
+fn fixed_strings_works_with_each_of_the_other_flags() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "a.b\naxb\nA.B\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "axb\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["-F", "-i"], "a.b\nA.B\n"),
+        (&["-F", "-v"], "axb\nA.B\n"),
+        (&["-F", "-n"], "1:a.b\n"),
+        (&["-F", "-c"], "1\n"),
+        (&["-F", "-l"], "a.txt\n"),
+        (&["-F", "-q"], ""),
+        (&["-Fivn"], "2:axb\n"),
+        (&["-c", "-i", "-F"], "2\n"),
+    ];
+    for &(flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["a.b", "a.txt"])
+            .assert()
+            .success()
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    // Where the text is on no line, each mode says so in its own way.
+    let cases: &[(&[&str], i32, &str)] = &[
+        (&["-F", "-i"], 1, ""),
+        (&["-F", "-v"], 0, "axb\n"),
+        (&["-F", "-c"], 1, "0\n"),
+        (&["-F", "-l"], 1, ""),
+        (&["-F", "-q"], 1, ""),
+    ];
+    for &(flags, code, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["a.b", "b.txt"])
+            .assert()
+            .code(code)
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+}
+
+#[test]
+fn fixed_strings_searches_several_files_and_standard_input() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "a.b\naxb\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "axb\n").unwrap();
+    minigrep(&dir)
+        .args(["-F", "-n", "a.b", "b.txt", "-", "a.txt"])
+        .write_stdin("axb\nxa.by\n")
+        .assert()
+        .success()
+        .stdout("(standard input):2:xa.by\na.txt:1:a.b\n")
+        .stderr("");
+}
+
+#[test]
+fn fixed_strings_with_newlines_is_several_plain_texts() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "a.b\naxb\nfoo(bar)\n2 * 3\n").unwrap();
+    minigrep(&dir)
+        .args(["-F", "foo(\n*\nx.b", "a.txt"])
+        .assert()
+        .success()
+        .stdout("foo(bar)\n2 * 3\n")
+        .stderr("");
+}
+
+#[test]
+fn several_patterns_work_with_each_of_the_other_flags() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nRed Fish\nblue cat\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["-i"], "one fish\nRed Fish\nblue cat\n"),
+        (&["-v"], "two birds\nRed Fish\n"),
+        (&["-n"], "1:one fish\n4:blue cat\n"),
+        (&["-c"], "2\n"),
+        (&["-l"], "a.txt\n"),
+        (&["-q"], ""),
+        (&["-F"], "one fish\nblue cat\n"),
+        (&["-Fivn"], "2:two birds\n"),
+    ];
+    for &(flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["fish\ncat", "a.txt"])
+            .assert()
+            .success()
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    minigrep(&dir)
+        .args(["dog\nhorse", "a.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn e_can_be_given_several_times_and_a_line_matching_any_pattern_is_selected() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nred fish\nblue cat\n").unwrap();
+    minigrep(&dir)
+        .args(["-e", "bird", "-e", "cat", "a.txt"])
+        .assert()
+        .success()
+        .stdout("two birds\nblue cat\n")
+        .stderr("");
+    for args in [&["-e", "bird"][..], &["-ebird"], &["--regexp", "bird"], &["--regexp=bird"]] {
+        minigrep(&dir)
+            .args(args)
+            .arg("a.txt")
+            .assert()
+            .success()
+            .stdout("two birds\n")
+            .stderr("");
+    }
+    minigrep(&dir)
+        .args(["-e", "dog", "-e", "horse", "a.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
+fn e_takes_a_pattern_that_starts_with_a_dash() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "-x marks\nno dash\nvalue --count here\n").unwrap();
+    minigrep(&dir)
+        .args(["-e", "-x", "a.txt"])
+        .assert()
+        .success()
+        .stdout("-x marks\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-e", "--count", "-e", "-x", "a.txt"])
+        .assert()
+        .success()
+        .stdout("-x marks\nvalue --count here\n")
+        .stderr("");
+}
+
+#[test]
+fn e_makes_every_argument_that_is_not_an_option_a_file() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "red fish\ntwo birds\n").unwrap();
+    minigrep(&dir)
+        .args(["-e", "fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:one fish\nb.txt:red fish\n")
+        .stderr("");
+    // Also one that comes before the `-e`.
+    minigrep(&dir)
+        .args(["a.txt", "-e", "fish", "-e", "bird", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:one fish\nb.txt:red fish\nb.txt:two birds\n")
+        .stderr("");
+}
+
+#[test]
+fn e_searches_standard_input_when_no_file_is_given() {
+    let dir = dir();
+    minigrep(&dir)
+        .args(["-e", "fish", "-e", "cat"])
+        .write_stdin("one fish\ntwo birds\nblue cat\n")
+        .assert()
+        .success()
+        .stdout("one fish\nblue cat\n")
+        .stderr("");
+}
+
+#[test]
+fn e_works_with_each_of_the_other_flags() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nRed Fish\nblue c.t\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["-i"], "one fish\nRed Fish\nblue c.t\n"),
+        (&["-v"], "two birds\nRed Fish\n"),
+        (&["-n"], "1:one fish\n4:blue c.t\n"),
+        (&["-c"], "2\n"),
+        (&["-l"], "a.txt\n"),
+        (&["-q"], ""),
+        (&["-F"], "one fish\nblue c.t\n"),
+        (&["-Fivn"], "2:two birds\n"),
+    ];
+    for &(flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["-e", "fish", "-e", "c.t", "a.txt"])
+            .assert()
+            .success()
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    // With `-F` each pattern is plain text.
+    minigrep(&dir)
+        .args(["-F", "-e", "f.sh", "-e", "c.t", "a.txt"])
+        .assert()
+        .success()
+        .stdout("blue c.t\n")
+        .stderr("");
+}
+
+#[test]
+fn e_with_newlines_in_a_pattern_adds_each_line_as_a_pattern() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nred fish\nblue cat\n").unwrap();
+    minigrep(&dir)
+        .args(["-e", "one\nbird", "-e", "cat", "a.txt"])
+        .assert()
+        .success()
+        .stdout("one fish\ntwo birds\nblue cat\n")
+        .stderr("");
+}
+
+#[test]
 fn l_prints_only_the_names_of_the_files_that_have_a_match() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\nred fish\n").unwrap();

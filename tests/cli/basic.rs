@@ -16,6 +16,76 @@ fn prints_the_lines_of_a_file_that_match() {
         .stderr("");
 }
 
+/// Runs minigrep with `pattern` on a file that holds `content`, and checks
+/// that the lines in `expected` are the ones printed.
+fn assert_selects(pattern: &str, content: &str, expected: &str) {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    minigrep(&dir)
+        .args([pattern, "a.txt"])
+        .assert()
+        .success()
+        .stdout(expected.to_string())
+        .stderr("");
+}
+
+#[test]
+fn pattern_wildcard_matches_any_one_character() {
+    let content = "cat\ncot\nct\ncoat\nc.t\n";
+    assert_selects("c.t", content, "cat\ncot\nc.t\n");
+    assert_selects(r"c\.t", content, "c.t\n");
+}
+
+#[test]
+fn pattern_repetition_matches_the_item_before_it_several_times() {
+    let content = "ct\ncat\ncaat\ncaaat\n";
+    assert_selects("ca*t", content, "ct\ncat\ncaat\ncaaat\n");
+    assert_selects("ca+t", content, "cat\ncaat\ncaaat\n");
+    assert_selects("ca?t", content, "ct\ncat\n");
+    assert_selects("ca{2,3}t", content, "caat\ncaaat\n");
+}
+
+#[test]
+fn pattern_anchors_match_at_the_ends_of_a_line_and_of_a_word() {
+    let content = "cat\nthe cat\ncat nap\nconcat\n";
+    assert_selects("^cat", content, "cat\ncat nap\n");
+    assert_selects("cat$", content, "cat\nthe cat\nconcat\n");
+    assert_selects("^cat$", content, "cat\n");
+    assert_selects(r"\bcat\b", content, "cat\nthe cat\ncat nap\n");
+}
+
+#[test]
+fn pattern_character_class_matches_one_character_of_a_set() {
+    let content = "cat\ncot\ncut\nc4t\nc t\n";
+    assert_selects("c[ao]t", content, "cat\ncot\n");
+    assert_selects("c[^ao]t", content, "cut\nc4t\nc t\n");
+    assert_selects("c[p-z]t", content, "cut\n");
+    assert_selects(r"c\dt", content, "c4t\n");
+    assert_selects("c[[:space:]]t", content, "c t\n");
+}
+
+#[test]
+fn pattern_alternation_matches_any_one_of_its_branches() {
+    let content = "one cat\ntwo dogs\nred fish\n";
+    assert_selects("cat|fish", content, "one cat\nred fish\n");
+}
+
+#[test]
+fn pattern_group_is_one_item_for_alternation_and_repetition() {
+    let content = "gray\ngrey\ngruey\nha\nhaha\n";
+    assert_selects("gr(a|e)y", content, "gray\ngrey\n");
+    assert_selects("^(ha){2}$", content, "haha\n");
+}
+
+#[test]
+fn pattern_with_newlines_is_several_patterns_and_any_one_can_match() {
+    let content = "one fish\ntwo birds\nred fish\nblue cat\n";
+    assert_selects("^one\ncat$", content, "one fish\nblue cat\n");
+    assert_selects("bird\nfish\nred", content, "one fish\ntwo birds\nred fish\n");
+    // As in grep, an empty line is the empty pattern and matches every line.
+    assert_selects("cat\n", content, content);
+}
+
 #[test]
 fn several_files_are_searched_in_the_order_given() {
     let dir = dir();
@@ -249,7 +319,10 @@ fn help_prints_the_usage_and_every_flag_on_stdout() {
             .code(0)
             .stderr("")
             .stdout(contains("Usage: minigrep [OPTIONS] <PATTERN> [FILE]...\n"))
+            .stdout(contains("       minigrep [OPTIONS] -e <PATTERN>... [FILE]...\n"))
             .stdout(contains("-c, --count"))
+            .stdout(contains("-e, --regexp <PATTERN>"))
+            .stdout(contains("-F, --fixed-strings"))
             .stdout(contains("-i, --ignore-case"))
             .stdout(contains("-l, --files-with-matches"))
             .stdout(contains("-n, --line-number"))

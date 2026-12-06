@@ -2,9 +2,9 @@
 
 use std::io::{self, BufRead};
 
-use regex::bytes::Regex;
 use termcolor::WriteColor;
 
+use crate::matcher::Matcher;
 use crate::printer::Printer;
 
 /// Which side of a search failed, so the caller can name the input only when
@@ -34,11 +34,11 @@ pub struct Options {
 }
 
 /// Searches `input` and prints what `options` asks for. The lines that match
-/// `regex` are the selected ones, unless `options` inverts that. Returns
+/// `matcher` are the selected ones, unless `options` inverts that. Returns
 /// whether any line was selected.
 pub fn search<R: BufRead, W: WriteColor>(
     mut input: R,
-    regex: &Regex,
+    matcher: &Matcher,
     options: &Options,
     printer: &mut Printer<W>,
 ) -> Result<bool, Error> {
@@ -51,7 +51,7 @@ pub fn search<R: BufRead, W: WriteColor>(
             break;
         }
         number += 1;
-        if regex.is_match(strip_terminator(&line)) != options.invert {
+        if matcher.is_match(strip_terminator(&line)) != options.invert {
             selected += 1;
             match options.output {
                 Output::Lines => printer.selected(number, &line).map_err(Error::Write)?,
@@ -73,20 +73,32 @@ pub fn search<R: BufRead, W: WriteColor>(
 }
 
 /// The line without its `\n` or `\r\n`, so that `$` matches before either.
+/// A `\r` with no `\n` after it is part of the text, also at the end of the
+/// input.
 fn strip_terminator(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
+    match line.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => line,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::printer;
+    use crate::{matcher, printer};
     use std::path::Path;
     use termcolor::NoColor;
 
     const fn options(output: Output, invert: bool) -> Options {
         Options { output, invert }
+    }
+
+    fn matching(pattern: &str) -> Matcher {
+        let options = matcher::Options {
+            ignore_case: false,
+            fixed_strings: false,
+        };
+        matcher::build(&[pattern.as_bytes()], &options).unwrap()
     }
 
     const LINES: Options = options(Output::Lines, false);
@@ -104,7 +116,7 @@ mod tests {
         line_number: bool,
         input: &[u8],
     ) -> (bool, Vec<u8>) {
-        let regex = Regex::new(pattern).unwrap();
+        let matcher = matching(pattern);
         let mut out = NoColor::new(Vec::new());
         let printer_options = printer::Options {
             file_name: false,
@@ -112,7 +124,7 @@ mod tests {
         };
         let mut printer = Printer::new(&mut out, printer_options);
         printer.begin_file(Path::new("input.txt"));
-        let selected = search(input, &regex, options, &mut printer).unwrap();
+        let selected = search(input, &matcher, options, &mut printer).unwrap();
         (selected, out.into_inner())
     }
 
@@ -138,6 +150,16 @@ mod tests {
         let (matched, out) = run("o+", false, b"foo\nbar\nboo\n");
         assert!(matched);
         assert_eq!(out, b"foo\nboo\n");
+    }
+
+    #[test]
+    fn line_that_matches_several_patterns_is_selected_once() {
+        let input = b"foo\nbar\nfoo bar\nbaz\n";
+        let (matched, out) = run("bar\nfoo", true, input);
+        assert!(matched);
+        assert_eq!(out, b"1:foo\n2:bar\n3:foo bar\n");
+        assert_eq!(count("bar\nfoo", input), (true, b"3\n".to_vec()));
+        assert_eq!(invert("bar\nfoo", input), (true, b"4:baz\n".to_vec()));
     }
 
     #[test]
@@ -179,6 +201,20 @@ mod tests {
     fn a_lone_carriage_return_inside_a_line_is_ordinary_text() {
         let (_, out) = run("a\rb", false, b"a\rb\n");
         assert_eq!(out, b"a\rb\n");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_at_the_end_of_the_input_is_ordinary_text() {
+        assert_eq!(run("foo$", false, b"foo\r"), (false, Vec::new()));
+        let (_, out) = run("^foo\r$", false, b"foo\r");
+        assert_eq!(out, b"foo\r\n");
+    }
+
+    #[test]
+    fn anchors_apply_to_each_line_and_a_match_never_spans_two_lines() {
+        let (_, out) = run("^a.*c$", true, b"abc\nxabc\nabcx\nab\nc\nac\r\n");
+        assert_eq!(out, b"1:abc\n6:ac\r\n");
+        assert_eq!(run("b\\s+c", false, b"ab\nc\n"), (false, Vec::new()));
     }
 
     #[test]
@@ -228,7 +264,7 @@ mod tests {
 
     /// Searches `FailsLater` for `a`. Gives the result and what was printed.
     fn search_input_that_fails_later(options: &Options) -> (Result<bool, Error>, Vec<u8>) {
-        let regex = Regex::new("a").unwrap();
+        let matcher = matching("a");
         let printer_options = printer::Options {
             file_name: false,
             line_number: false,
@@ -237,7 +273,7 @@ mod tests {
         let mut printer = Printer::new(&mut out, printer_options);
         printer.begin_file(Path::new("input.txt"));
         let input = io::BufReader::new(FailsLater(false));
-        let result = search(input, &regex, options, &mut printer);
+        let result = search(input, &matcher, options, &mut printer);
         (result, out.into_inner())
     }
 
@@ -381,7 +417,7 @@ mod tests {
             }
         }
 
-        let regex = Regex::new("a").unwrap();
+        let matcher = matching("a");
         let options = || printer::Options {
             file_name: false,
             line_number: false,
@@ -398,11 +434,11 @@ mod tests {
         for search_options in all {
             let mut printer = Printer::new(NoColor::new(Vec::new()), options());
             let input = io::BufReader::new(Failing);
-            let result = search(input, &regex, search_options, &mut printer);
+            let result = search(input, &matcher, search_options, &mut printer);
             assert!(matches!(result, Err(Error::Read(_))));
 
             let mut printer = Printer::new(NoColor::new(Failing), options());
-            let result = search(&b"a\nb\n"[..], &regex, search_options, &mut printer);
+            let result = search(&b"a\nb\n"[..], &matcher, search_options, &mut printer);
             assert!(matches!(result, Err(Error::Write(_))));
         }
 
@@ -410,11 +446,11 @@ mod tests {
         for search_options in [&QUIET, &INVERT_QUIET] {
             let mut printer = Printer::new(NoColor::new(Vec::new()), options());
             let input = io::BufReader::new(Failing);
-            let result = search(input, &regex, search_options, &mut printer);
+            let result = search(input, &matcher, search_options, &mut printer);
             assert!(matches!(result, Err(Error::Read(_))));
 
             let mut printer = Printer::new(NoColor::new(Failing), options());
-            let result = search(&b"a\nb\n"[..], &regex, search_options, &mut printer);
+            let result = search(&b"a\nb\n"[..], &matcher, search_options, &mut printer);
             assert!(matches!(result, Ok(true)));
         }
     }

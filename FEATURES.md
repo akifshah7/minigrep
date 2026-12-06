@@ -13,14 +13,20 @@ grep has one.
 - [x] Lines are printed byte-exact, including lines that are not valid UTF-8
 - [x] Lines ending in `\n` or `\r\n`, a last line with no line ending, and
       empty files are all handled
+- [x] A `\r` with no `\n` after it is part of the line, also at the very end
+      of the file
 - [x] Exit code 0 when something matched, 1 when nothing matched, 2 on an error
 - [x] Errors go to stderr and name the file
 - [x] An invalid pattern is reported on stderr with exit code 2
+- [x] The message for an invalid pattern says where the mistake is, counted
+      in characters, as in `at character 3`
+- [x] When the pattern argument holds several patterns, the message shows
+      the one that is wrong and its line, as in `on line 2 at character 3`
 - [x] `--help`, and exit code 2 for wrong usage
 - [x] A closed output pipe (`minigrep foo file | head`) ends the run quietly,
       with exit code 0
-- [x] Every error is a single line. A newline or other control character in a
-      file name or pattern is shown escaped
+- [x] Every error is a single line. A control character in a file name or
+      pattern, such as a newline in a file name, is shown escaped
 - [x] Wrong usage is reported in one line that points at `--help`
 - [x] A pattern that is not valid UTF-8, or too big to compile, is reported
       like any other invalid pattern
@@ -68,12 +74,34 @@ grep has one.
 
 ## 3. Patterns
 
+- [x] The pattern syntax set out in `DESIGN.md`: wildcard, repetition,
+      anchors, character classes, alternation and groups
+- [ ] A misspelt POSIX class is an invalid pattern, as in grep. Today
+      `[[:alpah:]]` and `[:alpha:]` are taken as plain classes of the
+      characters between the brackets, and match the wrong lines silently
 - [x] `-i` ignores case
-- [ ] `-F` treats the pattern as a fixed string, not a regex
-- [ ] `-w` matches whole words only
 - [x] `-v` selects the lines that do not match
-- [ ] `-e PATTERN` can be given several times; a line matching any of them is
+- [ ] `-v` with nothing but empty patterns (`minigrep -vc '' file`) ends the
+      run at once with exit code 1, as in grep: no count is printed and no
+      file is opened. Today every file is read, `-c` prints `0` for it, and
+      a file that cannot be read is reported with exit code 2
+- [ ] `-w` matches whole words only
+- [x] `-F` treats the pattern as a fixed string, not a regex
+- [x] With `-F`, a pattern that is not valid UTF-8 is searched for as the
+      bytes it is
+- [ ] `-F` takes text of any length. Today, with `-i`, text of tens of
+      thousands of letters outside ASCII is turned down as too big to
+      compile
+- [x] A newline in the pattern separates several patterns, as in grep. A
+      line matching any of them is selected, with and without `-F`
+- [x] `-e PATTERN` can be given several times; a line matching any of them is
       selected
+- [x] With `-e`, every argument that is not an option is a file
+- [x] `-e` takes a pattern that starts with `-`
+- [ ] `-e=foo` searches for `=foo`, as in grep. Today the `=` is taken as a
+      separator and `foo` is searched for. `-e =foo` does search for `=foo`
+- [x] The message for an invalid pattern says which `-e` it is in when there
+      are several, as in `in the 2nd -e at character 3`
 
 ## 4. Searching folders
 
@@ -114,6 +142,8 @@ measurement shows they help.
 - [ ] Matching against a whole block of the file at once and then finding the
       lines around each match, in place of matching line by line
 - [ ] Parallel search across files, with the output order unchanged
+- [ ] Searching for several patterns in one pass over a line, in place of
+      one pass for each pattern
 
 ## 7. Ignore rules and extras
 

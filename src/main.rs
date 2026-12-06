@@ -6,7 +6,7 @@ mod walk;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::anyhow;
@@ -44,21 +44,29 @@ fn report(message: &str) {
 /// here and the files after it are still searched. An error that ends the run
 /// comes back as a complete one-line message.
 fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
-    let pattern = args.pattern.to_string_lossy();
-    let invalid_pattern =
-        |reason: String| anyhow!("invalid pattern '{}': {reason}", one_line(&pattern));
-    let regex = match args.pattern.to_str() {
-        Some(pattern) => {
-            matcher::build(pattern, &args.matcher_options()).map_err(invalid_pattern)?
+    let patterns = args.patterns();
+    let patterns: Vec<&[u8]> = patterns.iter().map(|p| p.as_encoded_bytes()).collect();
+    let matcher = matcher::build(&patterns, &args.matcher_options()).map_err(|err| {
+        let mut message = format!("invalid pattern '{}'", one_line(&err.pattern));
+        // Only `-e` can give more than one pattern argument.
+        if let Some(argument) = err.argument {
+            message.push_str(&format!(" in the {} -e", ordinal(argument)));
         }
-        None => return Err(invalid_pattern("not valid UTF-8".to_string())),
-    };
+        if let Some(line) = err.line {
+            message.push_str(&format!(" on line {line}"));
+        }
+        if let Some(place) = err.place {
+            message.push_str(&format!(" at {place}"));
+        }
+        anyhow!("{message}: {}", err.reason)
+    })?;
 
-    let stdin_only = [PathBuf::from("-")];
-    let paths = if args.paths.is_empty() {
+    let stdin_only = [Path::new("-")];
+    let files = args.files();
+    let paths = if files.is_empty() {
         &stdin_only[..]
     } else {
-        &args.paths[..]
+        &files[..]
     };
 
     let options = args.search_options();
@@ -69,7 +77,7 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
     let mut file_failed = false;
     // An error from here is a failure to write the output.
     let mut search_files = || -> io::Result<()> {
-        for path in paths {
+        for &path in paths {
             let is_stdin = path.as_os_str() == "-";
             let name = if is_stdin {
                 Path::new(STDIN_NAME)
@@ -78,11 +86,11 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
             };
             printer.begin_file(name);
             let found = if is_stdin {
-                search::search(io::stdin().lock(), &regex, &options, &mut printer)
+                search::search(io::stdin().lock(), &matcher, &options, &mut printer)
             } else {
                 // Failing to open a file counts as failing to read it.
                 File::open(path).map_err(search::Error::Read).and_then(|file| {
-                    search::search(BufReader::new(file), &regex, &options, &mut printer)
+                    search::search(BufReader::new(file), &matcher, &options, &mut printer)
                 })
             };
             match found {
@@ -138,6 +146,18 @@ fn file_error(path: &Path, err: &io::Error) -> String {
 
 fn write_error(err: &io::Error) -> anyhow::Error {
     anyhow!("write error: {}", reason(err))
+}
+
+/// `number` as it is said of the place in a row: `1st`, `2nd`, `3rd`, `4th`.
+fn ordinal(number: usize) -> String {
+    let suffix = match (number % 10, number % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{number}{suffix}")
 }
 
 /// What went wrong, without the ` (os error N)` that std adds to OS errors.

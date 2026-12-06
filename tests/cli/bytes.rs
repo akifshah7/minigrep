@@ -43,6 +43,38 @@ fn matching_lines_keep_their_invalid_bytes() {
 }
 
 #[test]
+fn wildcard_does_not_match_an_invalid_byte_unless_the_pattern_goes_by_bytes() {
+    let content = b"one f\xffsh\ntwo fish \xff\n";
+    let (code, stdout) = search(&["f.sh"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"two fish \xff\n");
+
+    let (code, stdout) = search(&["f(?-u:.)sh"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, content);
+}
+
+#[test]
+#[cfg(unix)]
+fn fixed_strings_pattern_that_is_not_utf8_is_searched_for_as_its_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = dir();
+    let content = b"un caf\xe9.\r\nun caf\xe9s\nun caf\xc3\xa9.\n";
+    fs::write(dir.path().join("input"), content).unwrap();
+    let output = minigrep(&dir)
+        .arg("-F")
+        .arg(OsStr::from_bytes(b"caf\xe9."))
+        .arg("input")
+        .output()
+        .unwrap();
+    assert_eq!(output.stderr, b"");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"un caf\xe9.\r\n");
+}
+
+#[test]
 fn end_of_line_matches_before_lf_and_before_crlf() {
     let content = b"one fish\r\ntwo fish\nfish three\r\n";
     let (code, stdout) = search(&["fish$"], content);
@@ -55,6 +87,15 @@ fn last_line_without_a_line_ending_is_searched_and_printed_with_a_newline() {
     let (code, stdout) = search(&["-n", "fish$"], b"one bird\ntwo fish");
     assert_eq!(code, Some(0));
     assert_eq!(stdout, b"2:two fish\n");
+}
+
+#[test]
+fn carriage_return_with_no_line_feed_after_it_is_part_of_the_line() {
+    let content = b"one fish\r";
+    assert_eq!(search(&["fish$"], content), (Some(1), Vec::new()));
+    let (code, stdout) = search(&[r"fish\r$"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"one fish\r\n");
 }
 
 #[test]
