@@ -69,3 +69,41 @@ fn file_of_only_line_endings_has_empty_lines() {
     assert_eq!(code, Some(0));
     assert_eq!(stdout, b"1:\n2:\r\n3:\n");
 }
+
+// Linux file names are any bytes. Other systems may refuse this one.
+#[test]
+#[cfg(target_os = "linux")]
+fn file_name_that_is_not_utf8_is_printed_exactly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = dir();
+    let name = OsStr::from_bytes(b"caf\xe9.txt");
+    fs::write(dir.path().join(name), "one fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "red fish\n").unwrap();
+    let output = minigrep(&dir)
+        .arg("fish")
+        .arg(name)
+        .arg("b.txt")
+        .output()
+        .unwrap();
+    assert_eq!(output.stderr, b"");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"caf\xe9.txt:one fish\nb.txt:red fish\n");
+}
+
+#[test]
+fn standard_input_comes_out_exactly_as_it_went_in() {
+    let content: &[u8] = b"caf\xe9 au lait\r\n\xff\xfe\n\r\nno line ending \x80";
+    let dir = dir();
+    for args in [&[""][..], &["", "-"]] {
+        let output = minigrep(&dir)
+            .args(args)
+            .write_stdin(content)
+            .output()
+            .unwrap();
+        assert_eq!(output.stderr, b"", "{args:?}");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(output.stdout, [content, b"\n"].concat(), "{args:?}");
+    }
+}

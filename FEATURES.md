@@ -29,33 +29,49 @@ grep has one.
 - [x] The exit code is still 2 when the error message itself cannot be written
 - [x] A flag given more than once is accepted
 - [ ] Closed stdout (`minigrep foo file >&-`) is a write error with exit code
-      2, as in grep. Today the matches are dropped silently and the exit code
-      is 0
+      2, as in grep. Today the output is dropped silently, whether lines,
+      counts or file names, and the exit code is as if it had been written
 - [ ] `--help` exits 2 when its output cannot be written
       (`minigrep --help >/dev/full`), as in grep. Today it exits 0
-- [ ] An empty file name (`minigrep foo ""`) is reported as a file that does
-      not exist, as in grep. Today it is reported as wrong usage
+- [x] An empty file name (`minigrep foo ""`) is reported as a file that does
+      not exist, as in grep, and the other files are still searched
 
 ## 2. Inputs and output modes
 
-- [ ] Several file paths, searched in the order given
-- [ ] Each line is prefixed with its file name when more than one file is
+- [x] Several file paths, searched in the order given
+- [x] Each line is prefixed with its file name when more than one file is
       searched
-- [ ] Standard input is searched when no path is given
-- [ ] `-` as a path means standard input
-- [ ] A file that cannot be read is reported on stderr, the other files are
+- [x] Standard input is searched when no path is given
+- [x] `-` as a path means standard input
+- [x] Standard input is named `(standard input)` in the file-name prefix, in
+      the output of `-l` and in messages, as in grep
+- [ ] Closed stdin (`minigrep foo <&-`) is an error with exit code 2, as in
+      grep. Today it is searched as empty input and the exit code is 1
+- [x] A file that cannot be read is reported on stderr, the other files are
       still searched, and the exit code is 2
+- [x] The message for a file that cannot be read is the same in every mode,
+      and comes after the output of the files before it
 - [x] `-n` prints line numbers
-- [ ] `-c` prints the number of matching lines per file
-- [ ] `-l` prints only the names of files that have a match
-- [ ] `-q` prints nothing and only sets the exit code
+- [x] `-c` prints the number of matching lines per file
+- [x] `-c` prints a count of 0 too, and no count for a file that cannot be
+      read (grep prints `folder:0` for a folder; minigrep does not)
+- [ ] With `-c`, a closed output pipe gives exit code 1 when nothing matched.
+      Today the exit code is 0 even when the count that could not be written
+      was 0 (`minigrep -c foo file | true`)
+- [x] `-l` prints only the names of files that have a match
+- [x] `-q` prints nothing and only sets the exit code
+- [x] `-l` and `-q` stop reading an input at its first match, and `-q` does
+      not open the inputs after it
+- [x] `-q` exits 0 on a match even when a file before it could not be read,
+      as in grep
+- [x] `-q` wins over `-l`, and `-l` over `-c`, in any order
 
 ## 3. Patterns
 
 - [x] `-i` ignores case
 - [ ] `-F` treats the pattern as a fixed string, not a regex
 - [ ] `-w` matches whole words only
-- [ ] `-v` selects the lines that do not match
+- [x] `-v` selects the lines that do not match
 - [ ] `-e PATTERN` can be given several times; a line matching any of them is
       selected
 

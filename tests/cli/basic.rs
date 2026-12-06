@@ -17,10 +17,149 @@ fn prints_the_lines_of_a_file_that_match() {
 }
 
 #[test]
+fn several_files_are_searched_in_the_order_given() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "red fish\nblue fish\n").unwrap();
+    fs::write(dir.path().join("c.txt"), "no match here\n").unwrap();
+    minigrep(&dir)
+        .args(["fish", "b.txt", "c.txt", "a.txt"])
+        .assert()
+        .success()
+        .stdout("b.txt:red fish\nb.txt:blue fish\na.txt:one fish\n")
+        .stderr("");
+}
+
+#[test]
+fn file_name_is_printed_only_when_several_files_are_given() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/b.txt"), "red fish\n").unwrap();
+    minigrep(&dir)
+        .args(["fish", "sub/b.txt"])
+        .assert()
+        .success()
+        .stdout("red fish\n");
+    // The name is printed the way it was given.
+    minigrep(&dir)
+        .args(["-n", "fish", "./a.txt", "sub/b.txt"])
+        .assert()
+        .success()
+        .stdout("./a.txt:1:one fish\nsub/b.txt:1:red fish\n");
+}
+
+#[test]
+fn standard_input_is_searched_when_no_file_is_given() {
+    let dir = dir();
+    minigrep(&dir)
+        .arg("fish")
+        .write_stdin("one fish\ntwo birds\nred fish\n")
+        .assert()
+        .success()
+        .stdout("one fish\nred fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-n", "-i", "FISH"])
+        .write_stdin("one fish\ntwo birds\nred fish\n")
+        .assert()
+        .success()
+        .stdout("1:one fish\n3:red fish\n")
+        .stderr("");
+}
+
+#[test]
+fn dash_as_the_file_means_standard_input() {
+    let dir = dir();
+    for args in [&["fish", "-"][..], &["fish", "--", "-"]] {
+        minigrep(&dir)
+            .args(args)
+            .write_stdin("one fish\ntwo birds\n")
+            .assert()
+            .success()
+            .stdout("one fish\n")
+            .stderr("");
+    }
+}
+
+#[test]
+fn standard_input_is_searched_in_its_place_among_the_files() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "red fish\n").unwrap();
+    minigrep(&dir)
+        .args(["-n", "fish", "a.txt", "-", "b.txt"])
+        .write_stdin("two birds\nblue fish\n")
+        .assert()
+        .success()
+        .stdout("a.txt:1:one fish\n(standard input):2:blue fish\nb.txt:1:red fish\n")
+        .stderr("");
+}
+
+#[test]
+fn file_named_dash_is_searched_when_given_with_its_folder() {
+    let dir = dir();
+    fs::write(dir.path().join("-"), "one fish\n").unwrap();
+    minigrep(&dir)
+        .args(["fish", "./-"])
+        .write_stdin("red fish\n")
+        .assert()
+        .success()
+        .stdout("one fish\n")
+        .stderr("");
+}
+
+#[test]
+fn exit_code_1_when_nothing_matched_on_standard_input() {
+    let dir = dir();
+    for args in [&["cat"][..], &["cat", "-"]] {
+        minigrep(&dir)
+            .args(args)
+            .write_stdin("one fish\ntwo birds\n")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("");
+    }
+    minigrep(&dir)
+        .arg("fish")
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
 fn exit_code_0_when_something_matched() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\ntwo birds\n").unwrap();
     minigrep(&dir).args(["fish", "a.txt"]).assert().code(0);
+}
+
+#[test]
+fn exit_code_0_when_any_of_several_files_matched() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "two birds\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "one fish\n").unwrap();
+    fs::write(dir.path().join("c.txt"), "three cats\n").unwrap();
+    minigrep(&dir)
+        .args(["fish", "a.txt", "b.txt", "c.txt"])
+        .assert()
+        .code(0);
+}
+
+#[test]
+fn exit_code_1_when_nothing_matched_in_several_files() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "two birds\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "one fish\n").unwrap();
+    minigrep(&dir)
+        .args(["cat", "a.txt", "b.txt"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
 }
 
 #[test]
@@ -59,6 +198,25 @@ fn exit_code_2_when_the_file_cannot_be_read() {
 }
 
 #[test]
+fn exit_code_2_when_one_file_fails_and_the_others_are_searched() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "red fish\n").unwrap();
+    minigrep(&dir)
+        .args(["fish", "a.txt", "missing.txt", "b.txt"])
+        .assert()
+        .code(2)
+        .stdout("a.txt:one fish\nb.txt:red fish\n")
+        .stderr(contains("missing.txt"));
+    // Also when nothing matched in the files that could be read.
+    minigrep(&dir)
+        .args(["cat", "a.txt", "missing.txt", "b.txt"])
+        .assert()
+        .code(2)
+        .stdout("");
+}
+
+#[test]
 fn exit_code_2_for_an_invalid_pattern() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
@@ -74,7 +232,6 @@ fn exit_code_2_for_wrong_usage() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
     minigrep(&dir).assert().code(2).stdout("");
-    minigrep(&dir).arg("fish").assert().code(2).stdout("");
     minigrep(&dir)
         .args(["--no-such-flag", "fish", "a.txt"])
         .assert()
@@ -91,9 +248,13 @@ fn help_prints_the_usage_and_every_flag_on_stdout() {
             .assert()
             .code(0)
             .stderr("")
-            .stdout(contains("Usage: minigrep [OPTIONS] <PATTERN> <FILE>"))
+            .stdout(contains("Usage: minigrep [OPTIONS] <PATTERN> [FILE]...\n"))
+            .stdout(contains("-c, --count"))
             .stdout(contains("-i, --ignore-case"))
+            .stdout(contains("-l, --files-with-matches"))
             .stdout(contains("-n, --line-number"))
+            .stdout(contains("-q, --quiet"))
+            .stdout(contains("-v, --invert-match"))
             .stdout(contains("-h, --help"));
     }
 }
@@ -129,6 +290,36 @@ fn closed_output_pipe_ends_the_run_quietly() {
     assert_eq!(status.code(), Some(0));
 }
 
+#[test]
+fn closed_output_pipe_keeps_exit_code_2_when_a_file_had_failed() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let dir = dir();
+    let lines: String = (0..100_000).map(|n| format!("fish number {n}\n")).collect();
+    fs::write(dir.path().join("big.txt"), lines).unwrap();
+
+    let mut child = minigrep_std(&dir)
+        .args(["fish", "missing.txt", "big.txt"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert_eq!(first, "big.txt:fish number 0\n");
+    drop(stdout);
+
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("missing.txt"), "{stderr}");
+    assert_eq!(status.code(), Some(2));
+}
+
 /// Exit codes when stdout or stderr is `/dev/full`, where every write fails.
 #[cfg(target_os = "linux")]
 mod unwritable_output {
@@ -158,6 +349,36 @@ mod unwritable_output {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
+    }
+
+    #[test]
+    fn exit_code_0_when_a_quiet_run_matched_and_wrote_nothing() {
+        let dir = dir();
+        fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+        let output = minigrep_std(&dir)
+            .args(["-q", "fish", "a.txt"])
+            .stdout(dev_full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stderr, b"");
+    }
+
+    // With `-c` there is always a count to write, even when nothing matched.
+    #[test]
+    fn exit_code_2_when_a_count_of_0_cannot_be_written() {
+        let dir = dir();
+        fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
+        let output = minigrep_std(&dir)
+            .args(["-c", "cat", "a.txt"])
+            .stdout(dev_full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "minigrep: write error: No space left on device\n"
+        );
     }
 
     #[test]
