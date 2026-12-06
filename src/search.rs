@@ -247,7 +247,7 @@ impl<W: WriteColor> Lines<'_, W> {
     }
 
     /// Fills `parts` for a line that matches or does not. The parts are
-    /// places in the line without its line ending, so in the line too.
+    /// places in the line without its `\n`, so in the line too.
     fn find_parts(&mut self, line: &[u8], matches: bool) {
         if self.wants_parts && matches {
             self.matcher.find_parts(strip_terminator(line), &mut self.parts);
@@ -261,14 +261,11 @@ fn has_nul(bytes: &[u8]) -> bool {
     bytes.contains(&0)
 }
 
-/// The line without its `\n` or `\r\n`, so that `$` matches before either.
-/// A `\r` with no `\n` after it is part of the text, also at the end of the
-/// input.
+/// The line without its `\n`, so that `$` matches before it. As in grep, a
+/// `\r` is part of the text wherever it stands, also before the `\n`: `$`
+/// does not match before `\r\n`.
 fn strip_terminator(line: &[u8]) -> &[u8] {
-    match line.strip_suffix(b"\n") {
-        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
-        None => line,
-    }
+    line.strip_suffix(b"\n").unwrap_or(line)
 }
 
 #[cfg(test)]
@@ -411,8 +408,16 @@ mod tests {
 
     #[test]
     fn empty_lines_can_match() {
+        let (_, out) = run("^$", true, b"a\n\nb\n");
+        assert_eq!(out, b"2:\n");
+    }
+
+    #[test]
+    fn a_line_of_only_a_carriage_return_is_not_empty() {
         let (_, out) = run("^$", true, b"a\n\n\r\nb\n");
-        assert_eq!(out, b"2:\n3:\r\n");
+        assert_eq!(out, b"2:\n");
+        let (_, out) = run("^.$", true, b"a\n\n\r\nb\n");
+        assert_eq!(out, b"1:a\n3:\r\n4:b\n");
     }
 
     #[test]
@@ -423,8 +428,15 @@ mod tests {
     }
 
     #[test]
-    fn crlf_is_not_part_of_the_matched_text_and_is_kept_in_the_output() {
-        let (_, out) = run("^foo$", false, b"foo\r\nbar\r\nfoo\n");
+    fn a_carriage_return_before_the_newline_is_part_of_the_line() {
+        let input = b"foo\r\nbar\r\nfoo\n";
+        let (_, out) = run("^foo$", false, input);
+        assert_eq!(out, b"foo\n");
+        let (_, out) = run("^foo\r$", false, input);
+        assert_eq!(out, b"foo\r\n");
+        let (_, out) = run("^foo.$", false, input);
+        assert_eq!(out, b"foo\r\n");
+        let (_, out) = run("^foo", false, input);
         assert_eq!(out, b"foo\r\nfoo\n");
     }
 
@@ -443,8 +455,8 @@ mod tests {
 
     #[test]
     fn anchors_apply_to_each_line_and_a_match_never_spans_two_lines() {
-        let (_, out) = run("^a.*c$", true, b"abc\nxabc\nabcx\nab\nc\nac\r\n");
-        assert_eq!(out, b"1:abc\n6:ac\r\n");
+        let (_, out) = run("^a.*c$", true, b"abc\nxabc\nabcx\nab\nc\nac\r\nac");
+        assert_eq!(out, b"1:abc\n7:ac\n");
         assert_eq!(run("b\\s+c", false, b"ab\nc\n"), (false, Vec::new()));
     }
 
@@ -665,7 +677,9 @@ mod tests {
 
     #[test]
     fn count_includes_a_last_line_without_newline_and_crlf_lines() {
-        assert_eq!(count("a$", b"a\r\nb\na"), (true, b"2\n".to_vec()));
+        assert_eq!(count("a", b"a\r\nb\na"), (true, b"2\n".to_vec()));
+        // The `\r` is part of its line, so only the last line ends in `a`.
+        assert_eq!(count("a$", b"a\r\nb\na"), (true, b"1\n".to_vec()));
     }
 
     #[test]
@@ -785,9 +799,9 @@ mod tests {
     }
 
     #[test]
-    fn invert_matches_without_the_line_ending_too() {
+    fn invert_takes_a_carriage_return_before_the_newline_as_part_of_the_line() {
         let (_, out) = invert("^foo$", b"foo\r\nfood\r\nfoo\nfoo");
-        assert_eq!(out, b"2:food\r\n");
+        assert_eq!(out, b"1:foo\r\n2:food\r\n");
     }
 
     #[test]
@@ -1063,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn only_matching_leaves_the_line_ending_out_and_ends_each_part_with_a_newline() {
+    fn only_matching_ends_each_part_with_a_newline_whatever_ends_its_line() {
         let input = b"a fish\r\nfish\nfish, fish\r\nfish";
         let found = parts(lines(0, 0), input);
         assert_eq!(found.1, b"1:fish\n2:fish\n3:fish\n3:fish\n4:fish\n");
@@ -1399,8 +1413,10 @@ mod tests {
         );
         assert_eq!(
             colored("^one|fish$|d", &LINES, input),
-            "1:[one] fish, two [fish]\n2:bir[d]s\n3:re[d] [fish]\r\n"
+            "1:[one] fish, two [fish]\n2:bir[d]s\n3:re[d] fish\r\n"
         );
+        // A part that reaches the `\r` before the `\n` takes it in.
+        assert_eq!(colored("fish.$", &LINES, input), "3:red [fish\r]\n");
     }
 
     #[test]

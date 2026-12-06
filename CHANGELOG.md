@@ -4,6 +4,65 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### A round of bugs, checked against grep (2026-12-06)
+
+No new features. Each report was first run in minigrep and in grep 3.11
+side by side. One was a difference that is now gone, two are differences
+that are left open, and the rest were no difference at all.
+
+#### Changed
+
+- The `\r` of a line that ends in `\r\n` is now part of the line when it is
+  matched, as in grep. It was taken off with the `\n`, so `$` matched before
+  `\r\n`: `minigrep 'name$'` on a file with the line `name\r\n` printed the
+  line with exit code 0, where grep prints nothing with exit code 1. Now
+  minigrep does the same as grep. This goes back on what `DESIGN.md` said
+  before, that the line ending is taken off whichever it is.
+- What follows from it, all as in grep:
+  - A pattern has to allow for the `\r` to match at the end of such a line:
+    `name\r$`, `name.$`, `name\s$`, or `name\r?$` for both kinds of file.
+  - `^$` no longer matches a line that is only `\r\n`.
+  - `-v` and `-c` go by the same lines: `-v 'name$'` now selects that line.
+  - With `-o`, a part that reaches the `\r` is printed with it, so `.+`
+    prints `name\r`. A part that stops before it, as for `name`, is printed
+    as before. In colour such a part has the `\r` inside the colour.
+- A line is printed with the bytes it has, as before, and a pattern with no
+  `$` and nothing that can match a `\r` selects the lines it did.
+- `DESIGN.md` has a section "Lines that end in `\r\n`" under "Pattern
+  syntax", and no longer lists the `\r` under where `-o` differs from grep.
+- Tests in `search.rs` and `tests/cli/bytes.rs` that held the old rule now
+  hold this one, with new cases for the `\r` being matched, `-v`, `-c` and
+  `-o`.
+- `FEATURES.md` words the item about `\r` in stage 1 to say this. No item
+  that was open is ticked: nothing else changed in the code.
+
+#### Found and left open
+
+New items in `FEATURES.md`. Nothing was changed for them.
+
+- `-A=1`, `-B=1`, `-C=1` and `-m=1` are taken as 1, where grep takes `=1`
+  as the value and turns it down with exit code 2. It is the same thing as
+  `-e=foo` searching for `foo`, which stage 3 already had open and which
+  stays open: clap takes a `=` after a short option as a separator. The
+  new item stands next to that one.
+- Slashes in a row at the end of a folder given with `-r` are all printed:
+  `minigrep -r fish .//` prints `.//a.txt`, where grep prints `./a.txt`.
+  The item is in stage 4.
+
+#### Checked, and as in grep
+
+Nothing was changed for these. In each, minigrep and grep 3.11 gave the
+same output and exit code.
+
+- `minigrep -rn regex .` prints its paths with `./`, as in `./src/cli.rs`.
+  It is `-r` with no path that prints them without.
+- `-o 'x*'` prints no blank lines: an empty match prints nothing.
+- A last line with no `\n` is printed with one, also before the lines of
+  the next file.
+- With `-A`, `-B` or `-C` a `--` comes between the lines of two files.
+- `binary file matches` goes to stderr with exit code 0, also for each
+  file of `-r --binary`. grep printed it on stdout before version 3.5.
+
 ### `-NUM` for context (2026-12-06)
 
 An item of stage 5 of `FEATURES.md` that was left open when the context

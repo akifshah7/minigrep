@@ -75,11 +75,30 @@ fn fixed_strings_pattern_that_is_not_utf8_is_searched_for_as_its_bytes() {
 }
 
 #[test]
-fn end_of_line_matches_before_lf_and_before_crlf() {
+fn end_of_line_matches_before_lf_and_not_before_crlf() {
     let content = b"one fish\r\ntwo fish\nfish three\r\n";
     let (code, stdout) = search(&["fish$"], content);
     assert_eq!(code, Some(0));
-    assert_eq!(stdout, b"one fish\r\ntwo fish\n");
+    assert_eq!(stdout, b"two fish\n");
+    // The `\r` is the last character of its line, and can be matched.
+    for pattern in [r"fish\r$", "fish.$", r"fish\s$"] {
+        let (code, stdout) = search(&[pattern], content);
+        assert_eq!(code, Some(0), "{pattern}");
+        assert_eq!(stdout, b"one fish\r\n", "{pattern}");
+    }
+}
+
+#[test]
+fn file_with_crlf_line_endings_has_no_line_that_ends_in_its_last_letter() {
+    let content = b"name\r\nother\r\n";
+    assert_eq!(search(&["name$"], content), (Some(1), Vec::new()));
+    assert_eq!(search(&["-c", "name$"], content), (Some(1), b"0\n".to_vec()));
+    let (code, stdout) = search(&["-v", "name$"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, content);
+    let (code, stdout) = search(&["^name"], content);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, b"name\r\n");
 }
 
 #[test]
@@ -98,8 +117,8 @@ fn carriage_return_with_no_line_feed_after_it_is_part_of_the_line() {
     assert_eq!(stdout, b"one fish\r\n");
 }
 
-// A part is printed with the bytes it has. The line ending is no part of
-// the line, so each part ends in `\n`, also from a line that ends in `\r\n`.
+// A part is printed with the bytes it has, followed by `\n`. The `\r` of a
+// line that ends in `\r\n` is printed only with a part that reaches it.
 #[test]
 fn o_prints_the_parts_exactly_and_ends_each_with_a_newline() {
     let content: &[u8] = b"caf\xe9 fish \xff\xfe fish\r\nred fish\nlast fish";
@@ -109,7 +128,7 @@ fn o_prints_the_parts_exactly_and_ends_each_with_a_newline() {
     // `.` is one valid character, so a part ends before a byte that is not.
     let (code, stdout) = search(&["-o", ".+"], b"ab\xffcd\r\n");
     assert_eq!(code, Some(0));
-    assert_eq!(stdout, b"ab\ncd\n");
+    assert_eq!(stdout, b"ab\ncd\r\n");
 }
 
 #[test]
@@ -131,10 +150,10 @@ fn empty_file_has_no_lines_to_match() {
 }
 
 #[test]
-fn file_of_only_line_endings_has_empty_lines() {
+fn line_of_only_a_carriage_return_is_not_an_empty_line() {
     let (code, stdout) = search(&["-n", "^$"], b"\n\r\n\n");
     assert_eq!(code, Some(0));
-    assert_eq!(stdout, b"1:\n2:\r\n3:\n");
+    assert_eq!(stdout, b"1:\n3:\n");
 }
 
 // Linux file names are any bytes. Other systems may refuse this one.

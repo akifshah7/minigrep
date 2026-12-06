@@ -698,8 +698,9 @@ $ minigrep -o -n '[a-z]+ fish' rhyme.txt
 - `^`, `$` and `\b` go by the whole line, not by where the last part ended:
   `^a` has one part in `aaa`.
 - A part is printed with the bytes it has in the file, followed by `\n`.
-  The line ending is no part of the line, so a part from a line that ends
-  in `\r\n` ends in `\n` too.
+  As in grep, the `\r` of a line that ends in `\r\n` is part of the line:
+  a part that reaches it is printed with it, as `fish\r` for `fish.*`, and
+  a part that stops short of it, as for `fish`, without.
 - `-i` and `-F` work as they do for whole lines. The part is printed as the
   file has it, not as the pattern does.
 - With `-c`, `-l` and `-q` no line is printed, and `-o` changes nothing. The
@@ -747,8 +748,6 @@ Where `-o` differs from grep:
   as two patterns, `-e a -e ab`, both print `ab`.
 - A lazy repetition gives shorter parts: `<.*?>` prints `<a>` and `<b>` of
   `<a> <b>`. grep has no lazy repetition without `-P`.
-- In grep a `\r` before the `\n` is part of the line, and of a part that
-  reaches it.
 
 How it is built:
 
@@ -771,9 +770,11 @@ Reasons:
   same output.
 - The longest of the parts that start together makes the output the same
   whatever order the patterns were given in.
-- A part ends in `\n` and not in the line ending of its line, because the
-  output of `-o` is mostly fed to `sort` and `uniq`, where a `\r` at the
-  end of some parts would make two of one.
+- A part keeps a `\r` that it reaches, because the `\r` is part of the line
+  for matching, and a part is what matched. Leaving it out would print
+  nothing at all for a pattern that matches only the `\r`. The cost is that
+  such parts from a file with `\r\n` endings do not `sort` and `uniq`
+  together with the same text from a file without.
 - The places of the matches are what colouring them needs too, so the
   matcher's part of this is not for `-o` alone.
 
@@ -939,8 +940,8 @@ The pieces and their colours are grep's.
 | A line number | Green |
 | The `:` or `-` after a file name or line number, and the `--` between groups | Cyan |
 
-Nothing else is: not the rest of a line, not its line ending, not a count,
-and not a message on stderr.
+Nothing else is: not the rest of a line, not the `\n` that ends it, not a
+count, and not a message on stderr.
 
 - The parts that are coloured are the ones `-o` prints: none empty, none
   overlapping, and with several patterns the one that starts first, or the
@@ -1024,7 +1025,7 @@ A pattern is handed to the `regex` crate as it was typed, so the syntax is
 that crate's. minigrep adds none of its own and translates nothing, beyond
 taking a newline in the argument as the end of one pattern and the start of
 the next (see "Several patterns" below). A pattern is matched against one
-line at a time, without the line's `\n` or `\r\n`.
+line at a time, without the line's `\n`.
 
 These are the parts minigrep counts on. Each has a table of cases in
 `matcher.rs` and one end-to-end test.
@@ -1036,10 +1037,11 @@ These are the parts minigrep counts on. Each has a table of cases in
   makes it lazy, which does not change which lines are selected. It does
   change what `-o` prints.
 - **Anchors.** `^` and `$` are the start and the end of the line. `$` matches
-  before `\n` and before `\r\n`, because the line ending is taken off before
-  matching. A `\r` with no `\n` after it is part of the line, also at the end
-  of the file. `\b` and `\B` are a word boundary and its opposite, `\<` and
-  `\>` the start and the end of a word.
+  before the `\n` that ends the line, which is taken off before matching,
+  and at the end of a last line that has none. A `\r` is part of the line
+  wherever it stands, as in grep, also before the `\n`. See "Lines that end
+  in `\r\n`" below. `\b` and `\B` are a word boundary and its opposite,
+  `\<` and `\>` the start and the end of a word.
 - **Character classes.** `[abc]`, `[^abc]`, `[a-z]`, the Perl classes `\d`,
   `\w`, `\s` and their negations `\D`, `\W`, `\S`, the POSIX classes inside
   brackets such as `[[:alpha:]]`, and Unicode classes such as `\p{Greek}`.
@@ -1078,6 +1080,36 @@ Where this differs from `grep -E`:
 - Of two branches of an alternation that match at the same place, the first
   is taken, where grep takes the longer. The same lines are selected, and
   `-o` can print a shorter part. See "Only the matching parts".
+
+### Lines that end in `\r\n`
+
+A line ends at its `\n`, and nothing else is taken off it before matching.
+The `\r` of a line that ends in `\r\n`, as in a file from Windows, is the
+last character of the line. This is what grep does.
+
+- `$` does not match before `\r\n`. On a file with the lines `name\r\n` and
+  `other\r\n`, `name$` selects nothing and the exit code is 1. `name` and
+  `^name` select the first line.
+- The `\r` can be matched: `name\r$`, `name.$` and `name\s$` select the
+  line.
+- `^$` does not match a line that is only `\r\n`. It is not empty.
+- `-v` and `-c` follow from which lines match: `-v 'name$'` selects both
+  lines of that file, and `-c 'name$'` prints 0.
+- With `-o`, and in colour, a part that reaches the `\r` holds it.
+- A line is still printed with the bytes it has, `\r\n` and all.
+
+Reasons:
+
+- It is what grep does, so a script gets the same lines and the same exit
+  code from both.
+- A `\r` is then one thing everywhere: a character of the line, whether
+  or not a `\n` follows it.
+
+Consequences:
+
+- A pattern with `$` that is right for a file with `\n` endings selects
+  nothing in the same text with `\r\n` endings. It has to allow for the
+  `\r`, as in `name\r?$`.
 
 ### Several patterns
 

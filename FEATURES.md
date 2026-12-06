@@ -13,8 +13,9 @@ grep has one.
 - [x] Lines are printed byte-exact, including lines that are not valid UTF-8
 - [x] Lines ending in `\n` or `\r\n`, a last line with no line ending, and
       empty files are all handled
-- [x] A `\r` with no `\n` after it is part of the line, also at the very end
-      of the file
+- [x] A `\r` is part of the line wherever it stands, as in grep: before the
+      `\n`, so `name$` does not match `name\r\n`, and with no `\n` after
+      it, also at the very end of the file
 - [x] Exit code 0 when something matched, 1 when nothing matched, 2 on an error
 - [x] Errors go to stderr and name the file
 - [x] An invalid pattern is reported on stderr with exit code 2
@@ -100,6 +101,9 @@ grep has one.
 - [x] `-e` takes a pattern that starts with `-`
 - [ ] `-e=foo` searches for `=foo`, as in grep. Today the `=` is taken as a
       separator and `foo` is searched for. `-e =foo` does search for `=foo`
+- [ ] `-A=1`, `-B=1`, `-C=1` and `-m=1` are wrong usage with exit code 2, as
+      in grep, which takes `=1` as the value. Today the `=` is taken as a
+      separator, as it is for `-e=foo`, and the number is 1
 - [x] The message for an invalid pattern says which `-e` it is in when there
       are several, as in `in the 2nd -e at character 3`
 
@@ -135,6 +139,10 @@ grep has one.
 - [x] Each line is prefixed with its file path, also when the folder holds
       one file. The path is the folder as it was given with the way down to
       the file added
+- [ ] Slashes in a row at the end of a folder are printed as one, as in
+      grep: `tree/sub/a.txt` for `tree//` and `./a.txt` for `.//`. Today
+      they are all printed, as in `tree//sub/a.txt` and `.//a.txt`. Slashes
+      in a row in the middle, as in `tree//sub`, are printed by both
 - [x] A file or folder that cannot be read is reported on stderr, the search
       continues, and the exit code is 2
 - [x] Binary files are detected by a NUL byte: one in the first chunk read
