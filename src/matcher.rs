@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::fmt;
 use std::ops::Range;
 
-use regex::bytes::{Regex, RegexBuilder};
+use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 pub struct Options {
     pub ignore_case: bool,
@@ -15,15 +15,117 @@ pub struct Options {
 
 /// Tells whether a line matches what was asked for on the command line, and
 /// which parts of it do.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Matcher {
     /// One for each pattern. A line matches when any of them does.
     regexes: Vec<Regex>,
+    /// All of the patterns as one regex, which matches where any of them
+    /// does, so that one search of a line tells whether it matches. `None`
+    /// with one pattern, and when the patterns cannot be joined.
+    joined: Option<Regex>,
+    /// All of the patterns as a set, of which one search of a line tells
+    /// which of them match it. `None` with one pattern, and when the set
+    /// would be too big.
+    set: Option<RegexSet>,
+    /// How a block of whole lines is searched in place of one line. `None`
+    /// when the patterns do not allow it.
+    in_blocks: Option<InBlocks>,
+}
+
+/// What it takes to look for the patterns in a block of whole lines.
+#[derive(Clone, Debug)]
+struct InBlocks {
+    /// All of the patterns as one regex. Where a pattern matches a line of
+    /// the block, this matches at the same place in the block. It can match
+    /// in other places as well, such as across the end of a line.
+    regex: Regex,
+    /// Whether a block is cut off before the first line that has a byte
+    /// outside ASCII in it. A regex with `\b` or one of its kin is searched
+    /// for many times slower in text that has such a byte, and the one line
+    /// would slow down the search of the whole block.
+    ascii_only: bool,
+    /// Whether no match can have a `\n` in it, as far as the patterns
+    /// show. The first match in a block is then on one line, and finding
+    /// where it starts takes no longer than finding that there is one.
+    one_line: bool,
+    /// The text that matches of the patterns with `^` or `$` hold, where
+    /// there is more to the pattern than that text. A search of a block is slow where it
+    /// is frequent: see `is_slow_in`. `None` when no pattern has such text.
+    text: Option<Regex>,
 }
 
 impl Matcher {
     pub fn is_match(&self, line: &[u8]) -> bool {
-        self.regexes.iter().any(|regex| regex.is_match(line))
+        // The joined regex is the faster of the two, and the more so the
+        // more patterns there are.
+        match (&self.joined, &self.set) {
+            (Some(joined), _) => joined.is_match(line),
+            (None, Some(set)) => set.is_match(line),
+            (None, None) => self.regexes.iter().any(|regex| regex.is_match(line)),
+        }
+    }
+
+    /// Whether `lines_without_match` can tell anything. It cannot for some
+    /// patterns, and then every line has to be asked about with `is_match`.
+    pub fn searches_blocks(&self) -> bool {
+        self.in_blocks.is_some()
+    }
+
+    /// Whether a search of `block` is likely to take longer than reading
+    /// its lines one by one. `lines_without_match` is right about such a
+    /// block too, and slow.
+    ///
+    /// That is so for patterns with `^` or `$` where the text they hold is
+    /// frequent. Against one line such a pattern is turned down at the
+    /// first byte or the last. In a block the text is looked for, and each
+    /// place it is found at is looked into.
+    pub fn is_slow_in(&self, block: &[u8]) -> bool {
+        let text = self.in_blocks.as_ref().and_then(|in_blocks| in_blocks.text.as_ref());
+        text.is_some_and(|text| text_is_frequent(text, block))
+    }
+
+    /// How many bytes the lines at the start of `block` come to that do not
+    /// match. `block` is whole lines, each with its `\n`, and begins where a
+    /// line of the input does. Nothing is said about the line after those
+    /// lines: it may match or not, and so may the ones after it.
+    pub fn lines_without_match(&self, block: &[u8]) -> usize {
+        let Some(InBlocks { regex, ascii_only, one_line, .. }) = &self.in_blocks else {
+            return 0;
+        };
+        // The line that a block is cut off before is not clear, which is
+        // what the shorter block says of it.
+        let block = if *ascii_only && !block.is_ascii() {
+            let first = block.iter().position(|byte| !byte.is_ascii());
+            &block[..first.map_or(block.len(), |first| line_start(block, first))]
+        } else {
+            block
+        };
+        // No match starts before the leftmost one, so the lines before the
+        // line it starts on hold none.
+        if *one_line {
+            let leftmost = regex.find(block);
+            return leftmost.map_or(block.len(), |found| line_start(block, found.start()));
+        }
+        // A match can go on over many lines here. `shortest_match` stops at
+        // the first sign of a match, where `find` would follow the match to
+        // its end and then back to its start, however many lines that is.
+        // All it says is that there is a match that ends by `end`.
+        let Some(end) = regex.shortest_match(block) else {
+            return block.len();
+        };
+        // The lines before the one that the match ends on are clear if they
+        // hold no match themselves, which is asked the same way. `is_match`
+        // would say the same, and was measured to take up to 18 times as
+        // long to say it of lines that hold no match.
+        let before = line_start(block, end);
+        if before == 0 || regex.shortest_match(&block[..before]).is_none() {
+            return before;
+        }
+        // They do hold one, as can be with a match that goes on over several
+        // lines. The leftmost match there is starts on the first line that
+        // can match.
+        let leftmost = regex.find(&block[..before]);
+        leftmost.map_or(before, |found| line_start(block, found.start()))
     }
 
     /// Puts the parts of `line` that match into `parts`, from left to right,
@@ -45,18 +147,24 @@ impl Matcher {
             }
             return;
         }
-        // The next part for each pattern. It is looked for again only once
-        // the search has moved past its start, so a pattern that is not on
-        // the line is tried once, however many parts the others have.
-        let next = |regex| next_part(regex, line, 0);
-        let mut next: Vec<Option<Range<usize>>> = self.regexes.iter().map(next).collect();
+        // The next part for each pattern that can have one. It is looked
+        // for again only once the search has moved past its start.
+        let next = |regex| (regex, next_part(regex, line, 0));
+        let mut next: Vec<(&Regex, Option<Range<usize>>)> = match &self.set {
+            // Only a pattern that matches the line has a part in it, and
+            // one search of the line tells the set which those are.
+            Some(set) if self.regexes.len() >= WORTH_THE_SET => {
+                set.matches(line).iter().map(|index| next(&self.regexes[index])).collect()
+            }
+            _ => self.regexes.iter().map(next).collect(),
+        };
         loop {
-            for (regex, next) in self.regexes.iter().zip(&mut next) {
+            for (regex, next) in &mut next {
                 if next.as_ref().is_some_and(|part| part.start < at) {
                     *next = next_part(regex, line, at);
                 }
             }
-            let first = next.iter().flatten();
+            let first = next.iter().filter_map(|(_, part)| part.as_ref());
             let first = first.min_by_key(|part| (part.start, Reverse(part.end)));
             let Some(part) = first.cloned() else {
                 return;
@@ -65,6 +173,68 @@ impl Matcher {
             parts.push(part);
         }
     }
+}
+
+#[cfg(test)]
+impl Matcher {
+    /// The same matcher without what it takes to search a block, as it is
+    /// for the patterns that do not allow that.
+    pub fn line_by_line(mut self) -> Matcher {
+        self.in_blocks = None;
+        self
+    }
+
+    /// The same matcher without the joined regex, as it is for patterns
+    /// that cannot be joined.
+    pub fn without_joined(mut self) -> Matcher {
+        self.joined = None;
+        self
+    }
+
+    /// The same matcher with nothing that takes all the patterns at once,
+    /// so that each pattern is searched for on its own.
+    pub fn pattern_by_pattern(mut self) -> Matcher {
+        self.joined = None;
+        self.set = None;
+        self
+    }
+}
+
+/// From how many patterns on the set is asked which of them match a line,
+/// before the parts of the line are looked for. Asking it takes about as
+/// long as looking for eight patterns that are not on the line, one by one,
+/// and no longer for more of them.
+const WORTH_THE_SET: usize = 8;
+
+/// How much of the start of a block is looked through to see how frequent
+/// a text is there.
+const SAMPLE: usize = 1024;
+
+/// How many lines there have to be to each place a text is found for the
+/// text to be rare. A search of a block stops at each such place to see
+/// whether a match is there, which costs more than reading a line does.
+/// With `[a-z]+ text$` a block took as long as its lines read one by one
+/// when the text was on one line in eight, and with `^[a-z]+ text` when it
+/// was on one line in four.
+const LINES_TO_A_TEXT: usize = 8;
+
+/// Whether `text` is found too often at the start of `block` for a search
+/// of the block to be faster than reading its lines.
+fn text_is_frequent(text: &Regex, block: &[u8]) -> bool {
+    let sample = &block[..block.len().min(SAMPLE)];
+    // Counted in pieces short enough for the count to fit in a byte, which
+    // lets the compiler count many bytes in one step.
+    let count = |piece: &[u8]| -> u8 { piece.iter().map(|&byte| u8::from(byte == b'\n')).sum() };
+    let lines: usize = sample.chunks(128).map(|piece| usize::from(count(piece))).sum();
+    let rare = lines / LINES_TO_A_TEXT;
+    text.find_iter(sample).take(rare + 1).count() > rare
+}
+
+/// Where the line starts that the byte at `at` is on. For a `\n` that is the
+/// line it ends.
+fn line_start(block: &[u8], at: usize) -> usize {
+    let newline = block[..at].iter().rposition(|&byte| byte == b'\n');
+    newline.map_or(0, |newline| newline + 1)
 }
 
 /// The first part of `line` from `at` on that `regex` matches and that is
@@ -130,10 +300,11 @@ struct Mistake {
 /// its own, so an argument with no newline is one pattern.
 pub fn build(arguments: &[&[u8]], options: &Options) -> Result<Matcher, Error> {
     let mut regexes = Vec::with_capacity(arguments.len());
+    let mut sources = Vec::with_capacity(arguments.len());
     for (argument_index, argument) in arguments.iter().enumerate() {
         let patterns: Vec<&[u8]> = argument.split(|&byte| byte == b'\n').collect();
         for (line_index, pattern) in patterns.iter().enumerate() {
-            let regex = build_one(pattern, options).map_err(|mistake| Error {
+            let (regex, source) = build_one(pattern, options).map_err(|mistake| Error {
                 pattern: String::from_utf8_lossy(pattern).into_owned(),
                 argument: (arguments.len() > 1).then_some(argument_index + 1),
                 line: (patterns.len() > 1).then_some(line_index + 1),
@@ -141,13 +312,55 @@ pub fn build(arguments: &[&[u8]], options: &Options) -> Result<Matcher, Error> {
                 reason: mistake.reason,
             })?;
             regexes.push(regex);
+            sources.push(source);
         }
     }
-    Ok(Matcher { regexes })
+    let (joined, set) = if regexes.len() > 1 {
+        (build_joined(&sources, options, false), build_set(&sources, options))
+    } else {
+        (None, None)
+    };
+    let in_blocks = build_for_blocks(&regexes, &sources, joined.as_ref(), options);
+    Ok(Matcher { regexes, joined, set, in_blocks })
 }
 
-/// Builds the regex for one pattern, which holds no newline.
-fn build_one(pattern: &[u8], options: &Options) -> Result<Regex, Mistake> {
+/// Builds the one regex that matches where any of the patterns does, from
+/// the text each was built from. With `multi_line`, `^` and `$` match at
+/// the start and the end of each line of what is searched.
+///
+/// Some patterns cannot be joined, and are done without this. The regex
+/// can be too big. Two patterns can name a group the same. And a comment,
+/// which a pattern can end in after setting the flag `x`, takes in the `)`
+/// that closes its group.
+fn build_joined(sources: &[Cow<str>], options: &Options, multi_line: bool) -> Option<Regex> {
+    let source = match sources {
+        [source] => source.to_string(),
+        // Joined as `(?:a)|(?:b)`. In its group a pattern keeps its flags
+        // to itself.
+        _ => {
+            let groups: Vec<String> = sources.iter().map(|s| format!("(?:{s})")).collect();
+            groups.join("|")
+        }
+    };
+    RegexBuilder::new(&source)
+        .case_insensitive(options.ignore_case)
+        .multi_line(multi_line)
+        .build()
+        .ok()
+}
+
+/// Builds the set of all the patterns, from the text each was built from.
+/// Each pattern is taken on its own, so only its size can stand in the way.
+fn build_set(sources: &[Cow<str>], options: &Options) -> Option<RegexSet> {
+    RegexSetBuilder::new(sources.iter().map(AsRef::as_ref))
+        .case_insensitive(options.ignore_case)
+        .build()
+        .ok()
+}
+
+/// Builds the regex for one pattern, which holds no newline. The text it
+/// was built from comes with it.
+fn build_one<'p>(pattern: &'p [u8], options: &Options) -> Result<(Regex, Cow<'p, str>), Mistake> {
     // Plain text is searched for as the regex that matches exactly that text,
     // so the flags and the search treat both kinds of pattern alike.
     let pattern = if options.fixed_strings {
@@ -165,10 +378,240 @@ fn build_one(pattern: &[u8], options: &Options) -> Result<Regex, Mistake> {
             }
         }
     };
-    RegexBuilder::new(&pattern)
+    let regex = RegexBuilder::new(&pattern)
         .case_insensitive(options.ignore_case)
         .build()
-        .map_err(|err| mistake(&pattern, &err))
+        .map_err(|err| mistake(&pattern, &err))?;
+    Ok((regex, pattern))
+}
+
+/// Builds what looks for all the patterns in a block of lines, if they
+/// allow it. `regexes` are the patterns as they were built, `sources` the
+/// text each was built from, and `joined` the one regex for all of them if
+/// there is one.
+fn build_for_blocks(
+    regexes: &[Regex],
+    sources: &[Cow<str>],
+    joined: Option<&Regex>,
+    options: &Options,
+) -> Option<InBlocks> {
+    // Plain text has no anchors, and no character in it stands for anything
+    // but itself.
+    let marks = if options.fixed_strings {
+        Marks::default()
+    } else {
+        let mut marks = Marks::default();
+        sources.iter().for_each(|source| marks.read(source));
+        marks
+    };
+    if marks.input_anchor || (marks.line_anchor && marks.own_flags) || marks.bare_anchor {
+        return None;
+    }
+    let ascii_only = marks.word_boundary;
+    let one_line = !marks.may_hold_newline;
+    // A text regex that cannot be built is done without, and so is what it
+    // would have told.
+    let text = if marks.texts.is_empty() {
+        None
+    } else {
+        let texts: Vec<String> = marks.texts.iter().map(|text| regex::escape(text)).collect();
+        RegexBuilder::new(&texts.join("|"))
+            .case_insensitive(options.ignore_case)
+            .build()
+            .ok()
+    };
+    // With no anchor, what matches a line matches at the same place in a
+    // block, so the regex there is for a line will do.
+    let regex = if !marks.line_anchor {
+        match regexes {
+            [regex] => regex.clone(),
+            _ => joined?.clone(),
+        }
+    } else {
+        // With `multi_line`, `^` and `$` match at the start and the end of
+        // each line of a block, which is where they match when the line is
+        // all there is.
+        build_joined(sources, options, true)?
+    };
+    Some(InBlocks { regex, ascii_only, one_line, text })
+}
+
+/// What the text of the regexes shows that bears on searching a block of
+/// lines for them. The text is gone through by its characters and not
+/// parsed, so a mark can be set where a parser would not set it, as for a
+/// `^` in a class. None is left unset where it should be set.
+///
+/// All that sets a line apart from the same line in the middle of a block
+/// is what is on either side of it. Only an anchor can tell: the `\n` there
+/// is not a word character, so `\b` and its kin hold in the same places.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Marks {
+    /// `^` or `$`. With `multi_line` they are the start and the end of a
+    /// line of the block.
+    line_anchor: bool,
+    /// `\A` or `\z`, which nothing turns into the ends of a line.
+    input_anchor: bool,
+    /// A group that may set the flag `m` or `R` itself. `-m` makes `^` and
+    /// `$` the ends of the block whatever the builder was told. With `R`
+    /// and `multi_line`, `$` no longer matches between `\r` and `\n`, where
+    /// a line that ends in `\r` has its end.
+    own_flags: bool,
+    /// `\b`, `\B`, `\<` or `\>`.
+    word_boundary: bool,
+    /// `^` or `$` in a regex with no text that every match has to hold, as
+    /// in `^$` and `^[0-9]+`. A block could be searched for it, and it would
+    /// take longer: against one line the regex crate turns such a regex
+    /// down at the first byte of the line or at the last, and in a block it
+    /// has every byte to go through, with no text to look for first. On
+    /// lines of 70 bytes that was measured at up to twice the time.
+    bare_anchor: bool,
+    /// For each regex with `^` or `$` that is more than its text, that
+    /// text. Where it is frequent, a block takes longer than its lines.
+    texts: Vec<String>,
+    /// Something that can match a `\n`: an escape other than the few that
+    /// cannot, a class of the characters not in it, a class by name, the
+    /// flag `s`, or a control character that a range can start at. Only
+    /// how fast a search is hangs on this.
+    may_hold_newline: bool,
+}
+
+impl Marks {
+    /// Adds the marks of one regex.
+    fn read(&mut self, source: &str) {
+        // Whether a `^` or `$` is more likely an anchor than not.
+        let mut anchored = false;
+        let mut previous = None;
+        let mut chars = source.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                // The character after a backslash is taken with it, so that
+                // the `A` of `\\A` is not read as an anchor.
+                '\\' => match chars.next() {
+                    Some('A' | 'z') => self.input_anchor = true,
+                    Some('b' | 'B' | '<' | '>') => self.word_boundary = true,
+                    // A digit, a word character, or the character itself.
+                    Some('d' | 'w') => {}
+                    Some(escaped) if escaped.is_ascii_punctuation() => {}
+                    _ => self.may_hold_newline = true,
+                },
+                '^' | '$' => {
+                    self.line_anchor = true;
+                    // `[^` starts a class of the characters not in it.
+                    anchored |= previous != Some('[');
+                    self.may_hold_newline |= previous == Some('[');
+                }
+                // `[:` starts a class by name, as in `[[:space:]]`.
+                ':' => self.may_hold_newline |= previous == Some('['),
+                // The flags of a group come between `(?` and the next `)`
+                // or `:`. With the flag `x` there can be spaces before the
+                // `?`.
+                '(' => {
+                    if let Some(group) = chars.as_str().trim_start().strip_prefix('?') {
+                        let flags = group.split([')', ':']).next().unwrap_or_default();
+                        let turned_off = flags.split_once('-').map_or("", |(_, off)| off);
+                        self.own_flags |= flags.contains('R') || turned_off.contains('m');
+                        self.may_hold_newline |= flags.contains('s');
+                    }
+                }
+                _ => self.may_hold_newline |= c < '\n',
+            }
+            previous = Some(c);
+        }
+        if anchored {
+            match fixed_text(source) {
+                Text::None => self.bare_anchor = true,
+                Text::AtAnchor => {}
+                Text::Elsewhere(text) => self.texts.push(text),
+            }
+        }
+    }
+}
+
+/// The text that a regex with `^` or `$` is looked for by in a block.
+#[derive(Debug, PartialEq, Eq)]
+enum Text {
+    /// There is none of three characters or more.
+    None,
+    /// The regex is that text with `^` before it or `$` after it, and
+    /// nothing else. A search of a block looks for the text and has
+    /// only the anchor to check where it finds it. That was measured at
+    /// most a tenth slower than reading the lines, however frequent the
+    /// text, and up to twice as fast.
+    AtAnchor,
+    /// There is more to the regex, and it has to be matched at each place
+    /// the text is found.
+    Elsewhere(String),
+}
+
+/// Finds the text of a regex: three characters or more in a row that stand
+/// for themselves and that every match has to hold, as far as its
+/// characters show. That is text the regex crate can look for before
+/// anything else. It is the text the regex starts with if it starts with
+/// text, after a `^` or not, and else the longest, of the text before the
+/// first `.*` or `.+` if there is some. Only how fast a search is hangs on this, so it may be
+/// wrong either way.
+fn fixed_text(source: &str) -> Text {
+    // A branch or a group that can be left out need not hold the text.
+    let left_out = ["|", ")?", ")*", "){"];
+    if left_out.iter().any(|sign| source.contains(sign)) {
+        return Text::None;
+    }
+    // Each run of such characters, with where it starts and ends.
+    let mut runs: Vec<(usize, usize, String)> = Vec::new();
+    let mut run: Option<(usize, String)> = None;
+    // Where the first `.*` or `.+` is.
+    let mut any_text = source.len();
+    let mut in_class = false;
+    let mut chars = source.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let stands_for = match c {
+            // `\<` and `\>` are the ends of a word.
+            '\\' => chars.next().map(|(_, escaped)| escaped).filter(|escaped| {
+                escaped.is_ascii_punctuation() && !matches!(escaped, '<' | '>')
+            }),
+            '[' | ']' => {
+                in_class = c == '[';
+                None
+            }
+            // A count as in `a{2}`, or a name as in `\p{Greek}`.
+            '{' => {
+                chars.by_ref().find(|&(_, c)| c == '}');
+                None
+            }
+            _ => Some(c).filter(|c| !".+*?()^$#}".contains(*c)),
+        };
+        let can_be_left_out = matches!(chars.peek(), Some((_, '?' | '*' | '{')));
+        if c == '.' && !in_class && matches!(chars.peek(), Some((_, '*' | '+'))) {
+            any_text = any_text.min(at);
+        }
+        match stands_for {
+            Some(c) if !in_class && !can_be_left_out => {
+                run.get_or_insert((at, String::new())).1.push(c);
+            }
+            _ => runs.extend(run.take().map(|(start, text)| (start, at, text))),
+        }
+    }
+    runs.extend(run.take().map(|(start, text)| (start, source.len(), text)));
+    runs.retain(|(_, _, text)| text.chars().count() >= 3);
+    // The regex crate was measured to go by text that comes before a `.*`
+    // where there is some, also where the text after it is the rarer one.
+    if runs.iter().any(|&(_, end, _)| end <= any_text) {
+        runs.retain(|&(_, end, _)| end <= any_text);
+    }
+    let Some((start, end, first)) = runs.first() else {
+        return Text::None;
+    };
+    let before = &source[..*start];
+    let after = &source[*end..];
+    if matches!((before, after), ("^", "") | ("", "$")) {
+        return Text::AtAnchor;
+    }
+    if matches!(before, "" | "^") {
+        return Text::Elsewhere(first.clone());
+    }
+    // The first of the longest ones.
+    let longest = runs.iter().rev().max_by_key(|(_, _, run)| run.chars().count());
+    longest.map_or(Text::None, |(_, _, run)| Text::Elsewhere(run.clone()))
 }
 
 /// The regex that matches exactly `text`. A regex is a `str`, so a byte that
@@ -1034,6 +1477,115 @@ mod tests {
     }
 
     #[test]
+    fn several_patterns_are_looked_for_all_at_once_where_they_allow_it() {
+        // The patterns, whether they are joined, and whether there is a set.
+        let cases: &[(&[&str], bool, bool)] = &[
+            (&["fish"], false, false),
+            (&["fish", "cat"], true, true),
+            (&["fish\ncat"], true, true),
+            (&["^fish", "cat$", "\\bdog", ""], true, true),
+            (&["(?i)fish", "(?x) c a t"], true, true),
+            // Two groups of one name.
+            (&["(?P<pet>cat)", "(?P<pet>dog)"], false, true),
+            // A comment that takes in the rest of the joined regex.
+            (&["(?x)fish # of the sea", "cat"], false, true),
+            // Each one is under the size a regex can have, and the three
+            // together are not.
+            (&["a{1000}{130}", "b{1000}{130}", "c{1000}{130}"], false, false),
+        ];
+        for &(patterns, joined, set) in cases {
+            for ignore_case in [false, true] {
+                let arguments: Vec<&[u8]> = patterns.iter().map(|p| p.as_bytes()).collect();
+                let matcher = build(&arguments, &options(ignore_case, false)).unwrap();
+                assert_eq!(matcher.joined.is_some(), joined, "{patterns:?}");
+                assert_eq!(matcher.set.is_some(), set, "{patterns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn patterns_that_cannot_be_looked_for_at_once_still_match() {
+        let regex = options(false, false);
+        let cases: [&[&str]; 3] = [
+            &["(?P<pet>cat)", "(?P<pet>dog)", "(?P<pet>fi)sh"],
+            &["(?x)dog # of the sea", "(?x) c a t # too", "fi # sh"],
+            &["a{1000}{130}", "cat", "b{1000}{130}", "dog", "c{1000}{130}"],
+        ];
+        for patterns in cases {
+            let arguments: Vec<&[u8]> = patterns.iter().map(|p| p.as_bytes()).collect();
+            let matcher = build(&arguments, &regex).unwrap();
+            assert!(matcher.joined.is_none(), "{patterns:?}");
+            for line in [&b"a cat"[..], b"hotdog", b"dog, cat"] {
+                assert!(matcher.is_match(line), "{patterns:?}");
+            }
+            for line in [&b""[..], b"a bird", b"c a t", b"fi"] {
+                assert!(!matcher.is_match(line), "{patterns:?}");
+            }
+            assert_eq!(parts(patterns, &regex, b"dog, cat"), [b"dog", b"cat"], "{patterns:?}");
+        }
+    }
+
+    /// What `matcher` says of each line of `input`: whether it matches, and
+    /// its parts.
+    fn said_of_each_line(matcher: &Matcher, input: &[u8]) -> Vec<(bool, Vec<Range<usize>>)> {
+        let mut parts = Vec::new();
+        let lines = input.split(|&byte| byte == b'\n');
+        let said = lines.map(|line| {
+            matcher.find_parts(line, &mut parts);
+            (matcher.is_match(line), parts.clone())
+        });
+        said.collect()
+    }
+
+    // The joined regex and the set are only faster ways to the same answer.
+    #[test]
+    fn looking_for_several_patterns_at_once_finds_what_each_alone_finds() {
+        let lists: [&[&str]; 21] = [
+            &["a", "ab"],
+            &["ab", "a"],
+            &["abc", "bc", "c"],
+            &["", "a"],
+            &["x*", "b", "^"],
+            &["^a", "b$"],
+            &["^", "$"],
+            &["\\bab\\b", "c+"],
+            &["a|abc", "ab"],
+            &["(?i)A", "b"],
+            &["(?P<n>a)b", "(?P<n>c)"],
+            &["(?x)a b # c", "c c"],
+            &["a.c", "b.", ".b"],
+            &["[ab]+", "b[bc]"],
+            &["é", "a\\b"],
+            &["a b", " ", "b a"],
+            // From here on there are enough patterns for the set to be
+            // asked which of them are on a line.
+            &["aa", "ab", "ac", "ba", "bb", "bc", "ca", "cb", "cc"],
+            &["a", "b", "c", "ab", "bc", "abc", "^c", "a$", " "],
+            &["", "a+", "b+", "c+", "ab", "ba", "x", "y", "\\b"],
+            &["x", "y", "z", "xx", "yy", "zz", "x+", "é+b", "ca"],
+            &["(?P<n>a)", "(?P<n>ab)", "c", "x", "y", "z", "xx", "yy", "zz"],
+        ];
+        let characters: [&[u8]; 9] =
+            [b"a", b"b", b"c", b"A", b"B", b" ", "é".as_bytes(), b".", b"\xff"];
+        let inputs: Vec<Vec<u8>> = (1..4).map(|seed| sample(seed, &characters)).collect();
+        for patterns in lists {
+            let arguments: Vec<&[u8]> = patterns.iter().map(|p| p.as_bytes()).collect();
+            for (ignore_case, fixed_strings) in [(false, false), (true, false), (true, true)] {
+                let options = options(ignore_case, fixed_strings);
+                let matcher = build(&arguments, &options).unwrap();
+                let without_joined = matcher.clone().without_joined();
+                let one_by_one = matcher.clone().pattern_by_pattern();
+                for input in &inputs {
+                    let expected = said_of_each_line(&one_by_one, input);
+                    let case = format!("{patterns:?}, -i {ignore_case}, -F {fixed_strings}");
+                    assert_eq!(said_of_each_line(&matcher, input), expected, "{case}");
+                    assert_eq!(said_of_each_line(&without_joined, input), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixed_strings_takes_every_character_as_itself() {
         check_with(
             &options(false, true),
@@ -1152,5 +1704,614 @@ mod tests {
                 ("\u{c9}*", "\u{e9}".as_bytes(), false),
             ],
         );
+    }
+
+    /// How many bytes the lines at the start of `block` come to that the
+    /// patterns do not match, as `lines_without_match` has it.
+    fn clear(patterns: &[&str], block: &[u8]) -> usize {
+        let patterns: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+        let matcher = build(&patterns, &options(false, false)).unwrap();
+        assert!(matcher.searches_blocks(), "patterns {patterns:?}");
+        matcher.lines_without_match(block)
+    }
+
+    #[test]
+    fn block_is_clear_up_to_the_first_line_that_matches() {
+        // (patterns, block, the lines that are clear)
+        let cases: &[(&[&str], &[u8], &[u8])] = &[
+            (&["fish"], b"a\nb\nfish\nc\n", b"a\nb\n"),
+            (&["fish"], b"a\nb\nc fish d\nfish\n", b"a\nb\n"),
+            (&["fish"], b"fish\na\n", b""),
+            (&["fish"], b"a\nb\n", b"a\nb\n"),
+            (&["fish"], b"", b""),
+            // The empty pattern matches the first line, whatever is on it.
+            (&[""], b"a\nb\n", b""),
+            (&[""], b"\n", b""),
+            // An anchor holds for each line of the block.
+            (&["^fish"], b"a fish\nfish\n", b"a fish\n"),
+            (&["fish$"], b"fish a\na fish\n", b"fish a\n"),
+            (&["^fish$"], b"fish a\na fish\nfish\n", b"fish a\na fish\n"),
+            (&["^fish"], b"a fish\na fish\n", b"a fish\na fish\n"),
+            (&[r"\bb"], b"ab\nb\n", b"ab\n"),
+            (&[r"a\b"], b"ab\na\n", b"ab\n"),
+            // The first line that any of the patterns matches.
+            (&["x", "fish"], b"a\nfish\nx\n", b"a\n"),
+            (&["fish", "x"], b"a\nfish\nx\n", b"a\n"),
+            (&["x", "y"], b"a\nb\n", b"a\nb\n"),
+            (&["^fish", "bird$"], b"a fish\na bird\nfish\n", b"a fish\n"),
+        ];
+        for &(patterns, block, expected) in cases {
+            let clear = clear(patterns, block);
+            assert_eq!(&block[..clear], expected, "patterns {patterns:?}, block {block:?}");
+        }
+    }
+
+    #[test]
+    fn line_that_only_a_match_across_lines_ends_on_is_not_called_clear() {
+        // `a\s+b` matches `a\nb` in the block and no line of it. The block
+        // is clear up to the line that such a match ends on, and that line
+        // is left for `is_match` to turn down.
+        let block = b"x\na\nb\nx\n";
+        assert_eq!(clear(&[r"a\s+b"], block), b"x\na\n".len());
+        // From the line after it on, the rest is clear.
+        assert_eq!(clear(&[r"a\s+b"], b"x\n"), 2);
+        // Where a match across lines starts does not count either: the
+        // `a` of the second line is not on a line that matches.
+        let block = b"x\na\nab\nx\nb\n";
+        assert_eq!(clear(&["(?s)a.*b"], block), b"x\na\n".len());
+    }
+
+    #[test]
+    fn line_that_matches_is_not_called_clear_for_a_longer_match_around_it() {
+        // The regex crate reports the match of the first branch here, which
+        // ends two lines after the line that the second branch matches.
+        let block = b"x\na\nb\na\nx\n";
+        assert_eq!(clear(&[r"a\nb\na|b"], block), b"x\na\n".len());
+    }
+
+    /// Text of many short lines out of a few characters, so that short
+    /// patterns match some lines and not others. The same `seed` gives the
+    /// same text. Every line ends in `\n`.
+    fn sample(seed: u64, characters: &[&[u8]]) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let mut text = Vec::new();
+        for _ in 0..400 {
+            for _ in 0..next(6) {
+                text.extend_from_slice(characters[next(characters.len())]);
+            }
+            text.push(b'\n');
+        }
+        text
+    }
+
+    /// The numbers of the lines of `input` that match, counted from 0, when
+    /// each line is asked about.
+    fn lines_that_match(matcher: &Matcher, input: &[u8]) -> Vec<usize> {
+        let lines = input.split_inclusive(|&byte| byte == b'\n').enumerate();
+        let matching = lines.filter(|(_, line)| matcher.is_match(&line[..line.len() - 1]));
+        matching.map(|(number, _)| number).collect()
+    }
+
+    /// The same when the lines that `lines_without_match` calls clear are
+    /// passed over, and only the line after them is asked about.
+    fn lines_that_match_after_passing_over(matcher: &Matcher, input: &[u8]) -> Vec<usize> {
+        let mut matching = Vec::new();
+        let mut number = 0;
+        let mut rest = input;
+        while !rest.is_empty() {
+            let clear = matcher.lines_without_match(rest);
+            assert!(clear == 0 || rest[clear - 1] == b'\n', "clear lines are whole lines");
+            number += rest[..clear].iter().filter(|&&byte| byte == b'\n').count();
+            rest = &rest[clear..];
+            if let Some(newline) = rest.iter().position(|&byte| byte == b'\n') {
+                if matcher.is_match(&rest[..newline]) {
+                    matching.push(number);
+                }
+                number += 1;
+                rest = &rest[newline + 1..];
+            }
+        }
+        matching
+    }
+
+    #[test]
+    fn no_line_that_matches_is_among_the_lines_called_clear() {
+        // Each is one set of patterns. Between them they have every kind of
+        // thing that could tell a line in a block from a line on its own.
+        let regexes: &[&[&str]] = &[
+            &["ab"],
+            &["a"],
+            &[""],
+            &["zzz"],
+            // Anchors, with text for the block to be searched for.
+            &["^aba"],
+            &["aba$"],
+            &["^aba$"],
+            &["^aba.*b$"],
+            &["^a b"],
+            &["a b$"],
+            &["(?m)^aba"],
+            &["(?m)aba$"],
+            &[r"\Aaba"],
+            &[r"aba\z"],
+            &[r"\Aaba$"],
+            &["(?-m)^aba"],
+            &["(?-m:^aba)"],
+            &["(?-m:aba$)"],
+            &["(?i-m)^ABA"],
+            &["(?s-m:aba$)"],
+            &["(?R)aba$"],
+            &["(?Rm)aba$"],
+            &["(?Rm)^aba"],
+            &[r"(?R)aba\r$"],
+            &[r"(?R)^aba\r?$"],
+            &[r"aba\r$"],
+            &["(?x)( ?-m:^aba)"],
+            &["(?x)(  ?i-m:aba$)"],
+            &["(?x) ^ a b a # at the start"],
+            &["(?x)(?i) A B A $"],
+            &[r"^\Baba"],
+            &[r"aba\B$"],
+            // Anchors with none, which no block is searched for.
+            &["^$"],
+            &["^"],
+            &["$"],
+            &["a$|^b"],
+            &[r"^\s"],
+            &["^[^a]*$"],
+            // What can match a `\n`, and so across the end of a line.
+            &[r"a\s+b"],
+            &[r"\s"],
+            &[r"aba\s$"],
+            &[r"^aba\s"],
+            &[r"\n"],
+            &[r"a\nb"],
+            &[r"a\nb\na|b"],
+            &[r"aba\n\n"],
+            &[r"\x0A"],
+            &["[^a]+b"],
+            &["b[^a]*"],
+            &["aba[^a]*$"],
+            &["^[^a]*aba"],
+            &[r"\W+"],
+            &[r"\W"],
+            &[r"\D\D\D"],
+            &["(?s)a.*b"],
+            &["(?s)a.b"],
+            &["(?s).+"],
+            &["(?s)^aba.$"],
+            &["(?s)^.aba$"],
+            &["(?s-m)^aba.$"],
+            &[r"\P{Greek}{4}"],
+            // Word boundaries, next to ASCII and next to other characters.
+            &[r"\bab\b"],
+            &[r"\Bb"],
+            &[r"a\B"],
+            &[r"\b"],
+            &[r"\B"],
+            &[r"^\Bab "],
+            &[r" ab\B$"],
+            &[r"\<a"],
+            &[r"b\>"],
+            &[r"\b{start}b"],
+            &[r"a\b{end}"],
+            &[r"\b{start-half}a"],
+            &[r"b\b{end-half}"],
+            &[r"(?-u:\b)a"],
+            &[r"(?-u:\B)b"],
+            &["\u{e9}\\b"],
+            &["\\b\u{e9}"],
+            &["\\B\u{e9}"],
+            &["ab\u{e9}$"],
+            &["^\u{e9}ab"],
+            // Bytes that are not valid UTF-8.
+            &[r"(?-u:\xFF)"],
+            &[r"ab(?-u:\xFF)$"],
+            &[r"^(?-u:[^a])ab "],
+            &[r"\b(?-u:\xFF)"],
+            &["."],
+            &["^aba.$"],
+            // Several patterns.
+            &["ab", "^bab"],
+            &["zzz", "aba$"],
+            &["aba$", "zzz"],
+            &["^aba", "bab$", " "],
+            &[r"\Aa", "b"],
+            &["b", "(?-m)aba$"],
+            &["(?x)a # b", "b"],
+            &["(?x)a b # c", "^ b a b $"],
+            &["a#b", "b"],
+            &["(?P<n>a)b", "(?P<n>b)a"],
+            &["(?i)A", "B"],
+            &["(?i)^ABA", "BAB$"],
+            &["(?s)a.b", "a.b"],
+            &["a|", "b"],
+            &["(?U)a+", "b+?"],
+        ];
+        let letters = sample(1, &[b"a", b"b"]);
+        let words = sample(2, &[b"a", b"b", b" "]);
+        let mixed: &[&[u8]] = &[b"a", b"b", b" ", b"\r", b"\t", "\u{e9}".as_bytes(), b"\xff", b"."];
+        let mixed = sample(3, mixed);
+        let by_hand: &[u8] =
+            b"\n\naba\r\n\r\nb\na\n\n\xffab \nab\xff\naba\n\xc3\xa9ab\nab\xc3\xa9\n\n";
+        for patterns in regexes {
+            for ignore_case in [false, true] {
+                let bytes: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+                let matcher = build(&bytes, &options(ignore_case, false)).unwrap();
+                for input in [&letters[..], &words[..], &mixed[..], by_hand] {
+                    assert_eq!(
+                        lines_that_match_after_passing_over(&matcher, input),
+                        lines_that_match(&matcher, input),
+                        "patterns {patterns:?}, ignore_case {ignore_case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_line_that_matches_plain_text_is_among_the_lines_called_clear() {
+        let texts: &[&[&str]] = &[
+            &["ab"],
+            &["^"],
+            &["$"],
+            &["."],
+            &[r"\b"],
+            &[r"\A"],
+            &["a", "#", "(?x"],
+            &["\u{e9}", " "],
+            &["b ", " a"],
+        ];
+        let mixed: &[&[u8]] = &[b"a", b"b", b" ", b"^", b"$", b"\\", b"A", b"#", b"."];
+        let mixed = sample(4, mixed);
+        for patterns in texts {
+            for ignore_case in [false, true] {
+                let bytes: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+                let matcher = build(&bytes, &options(ignore_case, true)).unwrap();
+                assert!(matcher.searches_blocks(), "patterns {patterns:?}");
+                assert_eq!(
+                    lines_that_match_after_passing_over(&matcher, &mixed),
+                    lines_that_match(&matcher, &mixed),
+                    "patterns {patterns:?}, ignore_case {ignore_case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn patterns_that_can_tell_where_the_input_ends_are_not_searched_for_in_blocks() {
+        // (patterns, whether a block is searched for them)
+        let cases: &[(&[&str], bool)] = &[
+            (&["foo"], true),
+            (&["^foo$"], true),
+            (&["(?i)^foo"], true),
+            (&["(?m)^foo"], true),
+            (&["(?s)^foo."], true),
+            (&["[^f]oo"], true),
+            (&[""], true),
+            (&[r"\bfoo\b"], true),
+            (&[r"foo(?-u:\xFF)$"], true),
+            // `\A` and `\z` are the ends of the input and of nothing else.
+            (&[r"\Afoo"], false),
+            (&[r"foo\z"], false),
+            (&[r"a|(b\z)"], false),
+            // After a backslash that is escaped, `A` and `z` are letters.
+            (&[r"\\Afoo"], true),
+            (&[r"foo\\z"], true),
+            (&[r"\\\Afoo"], false),
+            // Without the flag `m`, `^` and `$` are the ends of the input.
+            (&["(?-m)^foo"], false),
+            (&["(?-m:^)foo"], false),
+            (&["(?i-sm)foo$"], false),
+            (&["(?x)( ?-m:^foo)"], false),
+            // With no `^` or `$` the flag changes nothing.
+            (&["(?-m)foo"], true),
+            // The flag `R` moves the end of a line that ends in `\r\n`.
+            (&["(?R)foo$"], false),
+            (&["(?R)foo"], true),
+            // Other flags leave the anchors alone.
+            (&["(?-u:^foo)"], true),
+            (&["(?s-i:foo$)"], true),
+            // One pattern that is not searched for in blocks is enough.
+            (&["foo", r"\Abar"], false),
+            (&[r"\Abar", "foo"], false),
+            (&["foo", "bar"], true),
+            (&["^foo", "bar$"], true),
+            // A comment takes in the rest of a regex, so a pattern that
+            // ends in one cannot be joined with others.
+            (&["(?x)foo # bar", "baz"], false),
+            (&["baz", "(?x)foo # bar"], false),
+            (&["foo # bar", "(?x)baz"], true),
+            (&["(?x)foo # bar"], true),
+            // Two groups of one name cannot be in one regex.
+            (&["(?P<a>foo)", "(?P<a>bar)"], false),
+            (&["(?P<a>foo)", "(?P<b>bar)"], true),
+        ];
+        for &(patterns, expected) in cases {
+            let bytes: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+            let matcher = build(&bytes, &options(false, false)).unwrap();
+            assert_eq!(matcher.searches_blocks(), expected, "patterns {patterns:?}");
+        }
+    }
+
+    #[test]
+    fn anchored_patterns_are_searched_for_in_blocks_only_with_text_to_look_for() {
+        // (pattern, whether a block is searched for it)
+        let cases = [
+            // Text of three characters or more that every match holds.
+            ("^foo", true),
+            ("foo$", true),
+            ("^foo$", true),
+            (r"^\s*foo", true),
+            ("^.*foo", true),
+            (r"^\[foo\]", true),
+            (r"^a\.b", true),
+            ("^foo+", true),
+            ("^f o", true),
+            ("^caf\u{e9}", true),
+            ("^foo[0-9]+$", true),
+            (r"^\d+ foo$", true),
+            // None, or less.
+            ("^", false),
+            ("$", false),
+            ("^$", false),
+            (r"^\s*$", false),
+            ("^[A-Z]", false),
+            (r"^\d{4}-\d\d", false),
+            (r"\s+$", false),
+            ("^fo", false),
+            ("^f.o", false),
+            ("^fo+o", false),
+            ("^.", false),
+            // Text that a match can do without.
+            ("^foo?", false),
+            ("^fo*o", false),
+            ("^fo{0,2}o", false),
+            ("^(foo)?", false),
+            ("^(foo)*$", false),
+            ("^(foo){2}", false),
+            ("^foo|^bar", false),
+            ("^(foo|b)", false),
+            // Characters of a class, a count or a name are not text.
+            ("^[foo]", false),
+            ("^[foo]bar", true),
+            ("^a{100}", false),
+            (r"^\p{Greek}", false),
+            (r"^\x{1F600}", false),
+            // A letter after a backslash is not one that stands for itself.
+            (r"^\w\d\s", false),
+            (r"^\bfo", false),
+            (r"^\bfoo", true),
+            // Without an anchor there is nothing to weigh.
+            ("[0-9]+", true),
+            (".", true),
+            ("[^a]", true),
+            ("[^a]*,[^b]", true),
+            (r"\^", true),
+            (r"\$", true),
+        ];
+        for (pattern, expected) in cases {
+            let matcher = build(&[pattern.as_bytes()], &options(false, false)).unwrap();
+            assert_eq!(matcher.searches_blocks(), expected, "pattern {pattern:?}");
+        }
+        // One anchored pattern with no text keeps the others out of blocks
+        // too: against a line it is still turned down at once.
+        let matcher = build(&[b"foo", b"^$"], &options(false, false)).unwrap();
+        assert!(!matcher.searches_blocks());
+        // Plain text has no anchors.
+        let matcher = build(&[b"^", b"$"], &options(false, true)).unwrap();
+        assert!(matcher.searches_blocks());
+    }
+
+    #[test]
+    fn text_of_an_anchored_regex_is_what_it_starts_with_or_its_longest() {
+        let elsewhere = |text: &str| Text::Elsewhere(text.to_string());
+        let cases = [
+            // Text and one anchor, and nothing else.
+            ("^foo", Text::AtAnchor),
+            ("foo$", Text::AtAnchor),
+            ("^foo bar", Text::AtAnchor),
+            (r"^\[foo\]", Text::AtAnchor),
+            (r"a\.b$", Text::AtAnchor),
+            ("^caf\u{e9}", Text::AtAnchor),
+            // The text that the regex starts with.
+            ("^foo$", elsewhere("foo")),
+            ("^foo[0-9]+$", elsewhere("foo")),
+            ("^foo.*barbaz", elsewhere("foo")),
+            ("foo [a-z]+ barbaz$", elsewhere("foo ")),
+            ("^foo+", elsewhere("foo")),
+            (r"foo\>$", elsewhere("foo")),
+            // The longest, and of two as long the first.
+            ("^[a-z]+ the", elsewhere(" the")),
+            ("[a-z]+ the$", elsewhere(" the")),
+            (r"^\d+ foo$", elsewhere(" foo")),
+            (r"^\s*foo", elsewhere("foo")),
+            (r"^\bfoo", elsewhere("foo")),
+            ("^[foo]bar", elsewhere("bar")),
+            ("^[a-z]+ ab [a-z]+ abcd", elsewhere(" abcd")),
+            ("^[a-z]+ abc [a-z]+ abc$", elsewhere(" abc ")),
+            (r"^[a-z]+ a\.b\$", elsewhere(" a.b$")),
+            // Of the text before the first `.*` or `.+`, if there is some.
+            ("^[a-z]+ the.*barbaz", elsewhere(" the")),
+            ("^[a-z]+ the.+barbaz$", elsewhere(" the")),
+            ("^[a-z]+ th.*ing$", elsewhere(" th")),
+            ("^.*barbaz", elsewhere("barbaz")),
+            ("^.* the .*barbaz", elsewhere("barbaz")),
+            ("^[.*]foo [a-z]+ barbaz", elsewhere(" barbaz")),
+            // None of three characters, or none that every match holds.
+            ("^", Text::None),
+            ("^$", Text::None),
+            ("^fo", Text::None),
+            ("^f.o", Text::None),
+            ("^foo?", Text::None),
+            ("^fo{0,2}o", Text::None),
+            ("^[foo]", Text::None),
+            ("^a{100}", Text::None),
+            (r"^\w\d\s", Text::None),
+            (r"^fo\<o", Text::None),
+            ("^foo|^bar", Text::None),
+            ("^(foo)?", Text::None),
+            ("^(foo)*$", Text::None),
+            ("^(foo){2}", Text::None),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(fixed_text(source), expected, "regex {source:?}");
+        }
+    }
+
+    /// `lines` lines, of which every one of the first `with_text` ends in
+    /// ` the`. No line is longer than ten bytes.
+    fn lines_with_text(lines: usize, with_text: usize) -> Vec<u8> {
+        let line = |number| if number < with_text { &b"x the\n"[..] } else { b"x y z\n" };
+        (0..lines).flat_map(line).copied().collect()
+    }
+
+    #[test]
+    fn block_is_slow_for_an_anchored_pattern_where_its_text_is_frequent() {
+        let regex = options(false, false);
+        let slow_in = |patterns: &[&str], options: &Options, block: &[u8]| {
+            let arguments: Vec<&[u8]> = patterns.iter().map(|p| p.as_bytes()).collect();
+            build(&arguments, options).unwrap().is_slow_in(block)
+        };
+        let frequent = lines_with_text(40, 40);
+        // More to the pattern than its text and an anchor.
+        let more = ["^[a-z]+ the", "[a-z]+ the$", "^x the$", "^[a-z]+ the.*zzz", "^x the[a-z]*"];
+        for pattern in more {
+            assert!(slow_in(&[pattern], &regex, &frequent), "pattern {pattern:?}");
+            assert!(!slow_in(&[pattern], &regex, &lines_with_text(40, 0)), "pattern {pattern:?}");
+        }
+        // One such pattern among several is enough.
+        assert!(slow_in(&["zzz", "^[a-z]+ the"], &regex, &frequent));
+        assert!(slow_in(&["^x the", "^[a-z]+ the"], &regex, &frequent));
+        // The text goes by the flags.
+        assert!(slow_in(&["^[a-z]+ THE"], &options(true, false), &frequent));
+        assert!(!slow_in(&["^[a-z]+ THE"], &regex, &frequent));
+        // Nothing but text and an anchor, no anchor, and plain text.
+        let no_more: [&[&str]; 5] =
+            [&["^x the"], &["the$"], &["x the"], &["[a-z]+ the"], &["^x the", "zzz"]];
+        for patterns in no_more {
+            assert!(!slow_in(patterns, &regex, &frequent), "patterns {patterns:?}");
+        }
+        assert!(!slow_in(&["^[a-z]+ the"], &options(false, true), &frequent));
+        // A pattern that no block is searched for.
+        assert!(!slow_in(&["^[a-z]+ t"], &regex, &frequent));
+        assert!(!slow_in(&[r"\A[a-z]+ the"], &regex, &frequent));
+    }
+
+    #[test]
+    fn text_is_frequent_from_more_than_one_place_in_eight_lines() {
+        let matcher = build(&[b"^[a-z]+ the"], &options(false, false)).unwrap();
+        // (lines, how many of them hold the text, whether that is frequent)
+        let cases = [
+            (16, 0, false),
+            (16, 2, false),
+            (16, 3, true),
+            (40, 5, false),
+            (40, 6, true),
+            (8, 1, false),
+            (8, 2, true),
+            (7, 0, false),
+            (7, 1, true),
+            (1, 1, true),
+            (0, 0, false),
+        ];
+        for (lines, with_text, frequent) in cases {
+            let block = lines_with_text(lines, with_text);
+            assert_eq!(matcher.is_slow_in(&block), frequent, "{with_text} of {lines} lines");
+        }
+        // Only the start of a block is looked at: 1024 bytes.
+        let mut block = lines_with_text(200, 0);
+        assert!(block.len() > 1024);
+        block.extend(lines_with_text(40, 40));
+        assert!(!matcher.is_slow_in(&block));
+        // Each place counts, also on one line.
+        let mut block = lines_with_text(16, 0);
+        block.extend_from_slice(b"x the the the\n");
+        assert!(matcher.is_slow_in(&block));
+        // A line that is longer than what is looked at.
+        let long = [&b"x the "[..], &[b'y'; 2000], b"\n"].concat();
+        assert!(matcher.is_slow_in(&long));
+        assert!(!matcher.is_slow_in(&[&[b'y'; 2000][..], b" the\n"].concat()));
+    }
+
+    #[test]
+    fn match_is_known_to_stay_on_one_line_where_nothing_can_match_a_newline() {
+        let one_line = |pattern: &str, options: &Options| {
+            let matcher = build(&[pattern.as_bytes()], options).unwrap();
+            matcher.in_blocks.as_ref().unwrap().one_line
+        };
+        let regex = options(false, false);
+        let stays = [
+            "foo",
+            "",
+            "^foo$",
+            "a.c",
+            "[a-z]+x",
+            r"\d+\w",
+            r"\bfoo\b",
+            r"a\.b\[c\]",
+            "(?i)foo",
+            "(?x) f o o",
+            "fo(o|a)*",
+            "caf\u{e9}",
+            r"\\s",
+        ];
+        for pattern in stays {
+            assert!(one_line(pattern, &regex), "pattern {pattern:?}");
+        }
+        let may_not = [
+            r"a\sb",
+            r"foo\s+$",
+            r"a\nb",
+            "[^a]b",
+            "[a-z&&[^b]]x",
+            "(?s)a.b",
+            "(?is:a.b)c",
+            r"\D",
+            r"\W+",
+            r"\pL",
+            r"\x41",
+            r"[\x00-\x20]",
+            "[[:space:]]x",
+            "a\tb",
+            "[\u{1}-z]",
+        ];
+        for pattern in may_not {
+            assert!(!one_line(pattern, &regex), "pattern {pattern:?}");
+        }
+        // Plain text has no newline in it.
+        assert!(one_line(r"a\sb", &options(false, true)));
+        assert!(one_line("a\tb", &options(false, true)));
+        // One pattern that can is enough.
+        let matcher = build(&[b"foo", br"a\sb"], &regex).unwrap();
+        assert!(!matcher.in_blocks.as_ref().unwrap().one_line);
+    }
+
+    #[test]
+    fn matcher_that_does_not_search_blocks_calls_no_line_clear() {
+        let matcher = build(&[br"\Afoo"], &options(false, false)).unwrap();
+        assert!(!matcher.searches_blocks());
+        assert_eq!(matcher.lines_without_match(b"a\nb\n"), 0);
+    }
+
+    #[test]
+    fn block_is_cut_off_before_a_line_outside_ascii_for_a_word_boundary() {
+        // Nothing matches, and the line with `\u{e9}` is still not clear.
+        let block = "a\nb\nd\u{e9}j\u{e0}\nc\n".as_bytes();
+        assert_eq!(clear(&[r"\bx\b"], block), b"a\nb\n".len());
+        assert_eq!(clear(&[r"x\B"], block), b"a\nb\n".len());
+        assert_eq!(clear(&[r"\<x"], block), b"a\nb\n".len());
+        assert_eq!(clear(&["y", r"x\>"], block), b"a\nb\n".len());
+        assert_eq!(clear(&[r"\bx\b"], "\u{e9}\na\n".as_bytes()), 0);
+        assert_eq!(clear(&[r"\bx\b"], b"\xff\na\n"), 0);
+        // A match before that line is found as in any block.
+        assert_eq!(clear(&[r"\bb\b"], block), b"a\n".len());
+        // Without a word boundary the whole block is searched.
+        assert_eq!(clear(&["x"], block), block.len());
+        assert_eq!(clear(&[r"\\bx"], block), block.len());
     }
 }

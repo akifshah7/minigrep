@@ -86,6 +86,87 @@ fn pattern_with_newlines_is_several_patterns_and_any_one_can_match() {
     assert_selects("cat\n", content, content);
 }
 
+// A file many times the size of the read buffer, where nearly every line is
+// passed over without being read on its own.
+#[test]
+fn few_lines_that_match_are_found_in_a_large_file() {
+    let dir = dir();
+    let mut content = String::new();
+    for number in 1..=200_000 {
+        match number {
+            1 | 70_000 | 70_001 | 200_000 => content.push_str("one fish\n"),
+            _ => content.push_str("two birds\n"),
+        }
+    }
+    fs::write(dir.path().join("a.txt"), &content).unwrap();
+    minigrep(&dir)
+        .args(["-n", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1:one fish\n70000:one fish\n70001:one fish\n200000:one fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-c", "-e", "^one", "-e", "cats", "a.txt"])
+        .assert()
+        .success()
+        .stdout("4\n");
+    minigrep(&dir)
+        .args(["-n", "-C", "1", "-m", "3", "fish$", "-"])
+        .write_stdin(content)
+        .assert()
+        .success()
+        .stdout(
+            "1:one fish\n2-two birds\n--\n\
+             69999-two birds\n70000:one fish\n70001:one fish\n70002-two birds\n",
+        );
+    minigrep(&dir).args(["cats", "a.txt"]).assert().code(1).stdout("");
+}
+
+// The same for a pattern with `^` whose text is on every line of the first
+// half of the file and on few of the second. Where it is frequent the lines
+// are read one by one, and where it is rare they are passed over.
+#[test]
+fn few_lines_that_match_an_anchored_pattern_are_found_where_its_text_is_frequent_or_rare() {
+    let dir = dir();
+    let mut content = String::new();
+    for number in 1..=200_000 {
+        match number {
+            1 | 70_000 | 70_001 | 150_000 | 200_000 => content.push_str("one birds\n"),
+            2..=100_000 => content.push_str("two birds\n"),
+            _ => content.push_str("red fish\n"),
+        }
+    }
+    fs::write(dir.path().join("a.txt"), &content).unwrap();
+    let found = "1:one birds\n70000:one birds\n70001:one birds\n\
+                 150000:one birds\n200000:one birds\n";
+    for pattern in ["^[a-z]+e birds", "[a-z]+e birds$", "^o[a-z]+ birds$", "^one birds$"] {
+        minigrep(&dir)
+            .args(["-n", pattern, "a.txt"])
+            .assert()
+            .success()
+            .stdout(found)
+            .stderr("");
+        minigrep(&dir).args(["-c", pattern, "a.txt"]).assert().success().stdout("5\n");
+        minigrep(&dir)
+            .args(["-c", "-v", pattern, "a.txt"])
+            .assert()
+            .success()
+            .stdout("199995\n");
+    }
+    minigrep(&dir)
+        .args(["-n", "-C", "1", "-m", "4", "^[a-z]+e birds", "-"])
+        .write_stdin(content)
+        .assert()
+        .success()
+        .stdout(
+            "1:one birds\n2-two birds\n--\n\
+             69999-two birds\n70000:one birds\n70001:one birds\n70002-two birds\n--\n\
+             149999-red fish\n150000:one birds\n150001-red fish\n",
+        );
+    minigrep(&dir).args(["^[a-z]+o birds$", "a.txt"]).assert().success();
+    minigrep(&dir).args(["^[a-z]+x birds$", "a.txt"]).assert().code(1).stdout("");
+}
+
 #[test]
 fn several_files_are_searched_in_the_order_given() {
     let dir = dir();
@@ -328,6 +409,7 @@ fn help_prints_the_usage_and_every_flag_on_stdout() {
             .stdout(contains("-e, --regexp <PATTERN>"))
             .stdout(contains("-F, --fixed-strings"))
             .stdout(contains("-i, --ignore-case"))
+            .stdout(contains("-j, --threads <NUM>"))
             .stdout(contains("-l, --files-with-matches"))
             .stdout(contains("-m, --max-count <NUM>"))
             .stdout(contains("-n, --line-number"))
@@ -360,6 +442,39 @@ fn closed_output_pipe_ends_the_run_quietly() {
     let mut first = String::new();
     stdout.read_line(&mut first).unwrap();
     assert_eq!(first, "fish number 0\n");
+    drop(stdout);
+
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(stderr, "");
+    assert_eq!(status.code(), Some(0));
+}
+
+// The same for a folder, whose files are searched on several threads.
+#[test]
+fn closed_output_pipe_ends_the_search_of_a_folder_quietly() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let dir = dir();
+    fs::create_dir(dir.path().join("tree")).unwrap();
+    let lines: String = (0..1000).map(|n| format!("fish number {n}\n")).collect();
+    for number in 0..200 {
+        fs::write(dir.path().join(format!("tree/{number:03}.txt")), &lines).unwrap();
+    }
+
+    let mut child = minigrep_std(&dir)
+        .args(["-r", "fish", "tree"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert_eq!(first, "tree/000.txt:fish number 0\n");
     drop(stdout);
 
     let mut stderr = String::new();

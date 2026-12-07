@@ -142,6 +142,19 @@ pub struct Args {
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
     include: Vec<String>,
 
+    /// With `-r`, search the files under a folder on NUM threads in all, 256
+    /// at most. With `-j 1` they are searched one after another. The output
+    /// is the same for every NUM. Without it, or with a NUM of 0, there is
+    /// a thread for each core
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "NUM",
+        value_parser = thread_count,
+        allow_negative_numbers = true
+    )]
+    threads: Option<usize>,
+
     /// Print only the names of the files that have a selected line
     #[arg(short = 'l', long)]
     pub files_with_matches: bool,
@@ -293,6 +306,12 @@ impl Args {
         }
     }
 
+    /// How many threads `-j` asks for in all, counting the one the run
+    /// starts on: 1 or more. `None` leaves the number to the machine.
+    pub fn threads(&self) -> Option<usize> {
+        self.threads.filter(|&threads| threads > 0)
+    }
+
     pub fn coloring(&self) -> printer::Coloring {
         match self.color {
             Color::Auto => printer::Coloring::Auto,
@@ -420,6 +439,21 @@ fn context_length(value: &str) -> Result<usize, String> {
         Ok(lines) => Ok(lines),
         Err(err) if *err.kind() == IntErrorKind::PosOverflow => Ok(usize::MAX),
         Err(_) => Err("not a number of lines".to_string()),
+    }
+}
+
+/// The most threads that `-j` can ask for. Each thread that searches has a
+/// matcher of its own and holds the output of files that wait for their
+/// turn, so a number without a bound could use up the memory.
+const MOST_THREADS: usize = 256;
+
+/// The value of `-j`: a number of threads. A number above the most there
+/// can be stands for that many.
+fn thread_count(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(threads) => Ok(threads.min(MOST_THREADS)),
+        Err(err) if *err.kind() == IntErrorKind::PosOverflow => Ok(MOST_THREADS),
+        Err(_) => Err("not a number of threads".to_string()),
     }
 }
 
@@ -844,7 +878,7 @@ mod tests {
 
     #[test]
     fn digits_that_are_a_value_or_come_after_two_dashes_are_left_alone() {
-        let cases: [&[&str]; 22] = [
+        let cases: [&[&str]; 26] = [
             &["foo", "a.txt"],
             &["-n", "foo", "-"],
             &["-e", "-2", "a.txt"],
@@ -863,6 +897,10 @@ mod tests {
             &["-m", "-1", "foo"],
             &["-m11", "foo"],
             &["--max-count", "-1", "foo"],
+            &["-j1", "foo"],
+            &["-rj2", "foo"],
+            &["-j", "-2", "foo"],
+            &["--threads", "-2", "foo"],
             &["--include", "-2", "--exclude", "-3", "foo"],
             &["--", "-2", "a.txt"],
             &["foo", "--", "-2", "-3n"],
@@ -1133,6 +1171,73 @@ mod tests {
             assert!(err.use_stderr(), "{value}");
             let problem =
                 format!("invalid value '{value}' for '--max-count <NUM>': not a number of lines");
+            assert_eq!(
+                usage_error(&err),
+                format!("{problem}; try 'minigrep --help'"),
+                "{value}"
+            );
+        }
+    }
+
+    /// The number of threads that `-j` asks for.
+    fn threads_of(flags: &[&str]) -> Option<usize> {
+        let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+        assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        args.threads()
+    }
+
+    #[test]
+    fn threads_are_left_to_the_machine_unless_asked_for() {
+        assert_eq!(threads_of(&[]), None);
+        assert_eq!(threads_of(&["-r", "-m", "2"]), None);
+        for flags in [&["-j", "0"][..], &["-j0"], &["--threads=0"], &["-j", "3", "-j", "0"]] {
+            assert_eq!(threads_of(flags), None, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn threads_can_be_written_in_every_way_an_option_with_a_value_can() {
+        let cases: [&[&str]; 9] = [
+            &["-j", "3"],
+            &["-j3"],
+            &["--threads", "3"],
+            &["--threads=3"],
+            &["-rj", "3"],
+            &["-rj3"],
+            &["-j", "+3"],
+            &["-j", "03"],
+            &["-j", "1", "-j", "3"],
+        ];
+        for flags in cases {
+            assert_eq!(threads_of(flags), Some(3), "{flags:?}");
+        }
+        assert_eq!(threads_of(&["-j1"]), Some(1));
+        assert_eq!(threads_of(&["-j", "0", "-j", "1"]), Some(1));
+        // The digits after `-j` are its value, not `-NUM`.
+        let args = Args::try_parse_arguments(["minigrep", "-j2", "foo"]).unwrap();
+        assert_eq!(args.threads(), Some(2));
+        assert_eq!(args.search_options().context.before, 0);
+    }
+
+    #[test]
+    fn threads_above_the_most_there_can_be_are_that_many() {
+        assert_eq!(threads_of(&["-j", "256"]), Some(256));
+        for value in ["257", "100000", "18446744073709551616", "99999999999999999999999999999"] {
+            assert_eq!(threads_of(&["-j", value]), Some(MOST_THREADS), "{value}");
+            assert_eq!(threads_of(&[&format!("--threads={value}")]), Some(MOST_THREADS), "{value}");
+        }
+    }
+
+    #[test]
+    fn threads_that_are_not_a_number_of_threads_are_wrong_usage() {
+        for value in ["x", "1x", "", "1.5", "-1", "-0", " 1"] {
+            let argv = ["minigrep", "-j", value, "foo", "a.txt"];
+            let err = Args::try_parse_from(argv).unwrap_err();
+            assert!(err.use_stderr(), "{value}");
+            let problem =
+                format!("invalid value '{value}' for '--threads <NUM>': not a number of threads");
             assert_eq!(
                 usage_error(&err),
                 format!("{problem}; try 'minigrep --help'"),

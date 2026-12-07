@@ -2,14 +2,19 @@ mod cli;
 mod matcher;
 mod printer;
 mod search;
+mod threads;
 mod walk;
 
 use std::fs::File;
 use std::io::{self, BufReader, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
 
 use anyhow::anyhow;
+
+use crate::threads::Turn;
 
 /// What standard input is called in file-name prefixes and messages, as in
 /// grep.
@@ -85,10 +90,28 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
     let mut printer = printer::Printer::stdout(printer_options, args.coloring());
     let mut selected = false;
     let mut file_failed = false;
-    // An error from here is a failure to write the output.
-    let mut search_files = || -> io::Result<()> {
-        for input in walk.inputs(&paths) {
-            let (name, found) = match input {
+    // The files found under a folder are searched on other threads, each
+    // with its output held until the files before it have been written.
+    let holder = printer.holder(HELD_OUTPUT);
+    let threads = holder.map_or(0, |_| worker_threads(args.threads()));
+    let is_for_worker =
+        |input: &walk::Input| matches!(input, walk::Input::File { named: false, .. });
+    let worker = || {
+        // A regex is fastest on the thread that used it first, so each
+        // thread has its own.
+        let matcher = matcher.clone();
+        let options = &folder_options;
+        move |input| search_ahead(input, &matcher, options, holder, output_file)
+    };
+    // Takes in one input in its turn. An error is a failure to write the
+    // output, and `true` ends the run.
+    let mut settle = |turn: Turn<walk::Input, Ahead>| -> io::Result<bool> {
+        let (name, found) = match turn {
+            Turn::Done(Ahead::Searched { path, held, found }) => {
+                printer.write_held(&held)?;
+                (path, found)
+            }
+            Turn::Item(input) | Turn::Done(Ahead::TooMuch(input)) => match input {
                 walk::Input::Stdin => {
                     let name = PathBuf::from(STDIN_NAME);
                     printer.begin_file(&name);
@@ -106,39 +129,49 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
                     (path, found)
                 }
                 walk::Input::Failed { path, error } => (path, Err(search::Error::Read(error))),
-            };
-            match found {
-                Ok(found) => {
-                    if found == search::Found::InBinary {
-                        // In place of the lines, and where they would have
-                        // been. Not a failure: the exit code is that of a
-                        // selected line.
-                        let flushed = printer.flush();
-                        report(&format!("{}: binary file matches", file_name(&name)));
-                        flushed?;
-                    }
-                    selected |= found != search::Found::Nothing;
-                    // One selected line settles a quiet run, so the inputs
-                    // after this one are not opened.
-                    if quiet && selected {
-                        break;
-                    }
-                }
-                Err(search::Error::Read(err)) => {
-                    // The lines found so far go out first, so that on a
-                    // terminal the message comes after them, where the file
-                    // would have been.
+            },
+        };
+        match found {
+            Ok(found) => {
+                if found == search::Found::InBinary {
+                    // In place of the lines, and where they would have
+                    // been. Not a failure: the exit code is that of a
+                    // selected line.
                     let flushed = printer.flush();
-                    report(&file_error(&name, &err));
-                    file_failed = true;
+                    report(&format!("{}: binary file matches", file_name(&name)));
                     flushed?;
                 }
-                Err(search::Error::Write(err)) => return Err(err),
+                selected |= found != search::Found::Nothing;
+                // One selected line settles a quiet run, so nothing is done
+                // with the inputs after this one.
+                Ok(quiet && selected)
             }
+            Err(search::Error::Read(err)) => {
+                // The lines found so far go out first, so that on a
+                // terminal the message comes after them, where the file
+                // would have been.
+                let flushed = printer.flush();
+                report(&file_error(&name, &err));
+                file_failed = true;
+                flushed?;
+                Ok(false)
+            }
+            Err(search::Error::Write(err)) => Err(err),
         }
-        printer.flush()
     };
-    if let Err(err) = search_files() {
+    let inputs = walk.inputs(&paths);
+    let outcome = threads::in_order(inputs, threads, is_for_worker, worker, |turn| {
+        match settle(turn) {
+            Ok(false) => ControlFlow::Continue(()),
+            Ok(true) => ControlFlow::Break(Ok(())),
+            Err(err) => ControlFlow::Break(Err(err)),
+        }
+    });
+    let searched = match outcome {
+        ControlFlow::Break(Err(err)) => Err(err),
+        _ => printer.flush(),
+    };
+    if let Err(err) = searched {
         // A reader that went away, as in `minigrep foo file | head`, ends the
         // run without an error.
         if err.kind() != io::ErrorKind::BrokenPipe {
@@ -160,6 +193,65 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// The most output of one file that is held in memory while the file waits
+/// for its turn. A file that prints more is searched again when its turn has
+/// come, straight to the output.
+const HELD_OUTPUT: usize = 1 << 20;
+
+/// How many threads search the files found under a folder, when `-j` asked
+/// for `asked` threads in all: that many but one. Unless it asked, there is
+/// a thread in all for each core. The one that does not search is the
+/// thread that walks the folders and writes the output, which has about as
+/// much to do as a searching thread when the files are small. With one
+/// thread in all there is no other, and the files are searched in turn as
+/// they are found.
+fn worker_threads(asked: Option<usize>) -> usize {
+    let cores = || thread::available_parallelism().map_or(1, |cores| cores.get());
+    asked.unwrap_or_else(cores).saturating_sub(1)
+}
+
+/// What a worker thread made of a file found under a folder.
+enum Ahead {
+    /// It was searched. What it printed is held, to be written in its turn.
+    Searched {
+        path: PathBuf,
+        held: printer::Held,
+        found: Result<search::Found, search::Error>,
+    },
+    /// It printed more than is held in memory, so it is still to be
+    /// searched.
+    TooMuch(walk::Input),
+}
+
+/// Searches a file found under a folder, on a worker thread, with its
+/// output held in memory.
+fn search_ahead(
+    input: walk::Input,
+    matcher: &matcher::Matcher,
+    options: &search::Options,
+    holder: Option<printer::Holder>,
+    output_file: Option<FileId>,
+) -> Ahead {
+    let (walk::Input::File { path, .. }, Some(holder)) = (&input, holder) else {
+        return Ahead::TooMuch(input);
+    };
+    let mut printer = holder.printer(path);
+    // Failing to open a file counts as failing to read it.
+    let file = open(path, output_file).map_err(search::Error::Read);
+    let found = file.and_then(|file| {
+        search::search(BufReader::new(file), matcher, options, &mut printer)
+    });
+    match found {
+        // Only the limit makes a write into memory fail.
+        Err(search::Error::Write(_)) => Ahead::TooMuch(input),
+        found => Ahead::Searched {
+            path: path.clone(),
+            held: printer.into_held(),
+            found,
+        },
+    }
 }
 
 /// What tells one file from every other: its device and its number there.

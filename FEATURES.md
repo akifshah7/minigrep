@@ -68,7 +68,8 @@ grep has one.
 - [x] `-l` prints only the names of files that have a match
 - [x] `-q` prints nothing and only sets the exit code
 - [x] `-l` and `-q` stop reading an input at its first match, and `-q` does
-      not open the inputs after it
+      not open the inputs after it. The files under a folder are the
+      exception since they are searched on several threads; see stage 6
 - [x] `-q` exits 0 on a match even when a file before it could not be read,
       as in grep
 - [x] `-q` wins over `-l`, and `-l` over `-c`, in any order
@@ -91,8 +92,8 @@ grep has one.
 - [x] With `-F`, a pattern that is not valid UTF-8 is searched for as the
       bytes it is
 - [ ] `-F` takes text of any length. Today, with `-i`, text of tens of
-      thousands of letters outside ASCII is turned down as too big to
-      compile
+      thousands of letters outside ASCII, or of `k` or `s`, is turned down
+      as too big to compile
 - [x] A newline in the pattern separates several patterns, as in grep. A
       line matching any of them is selected, with and without `-F`
 - [x] `-e PATTERN` can be given several times; a line matching any of them is
@@ -256,16 +257,94 @@ grep has one.
 
 ## 6. Speed
 
-The first item comes first. The others are candidates, kept only if the
+The timing comes first. The others are candidates, kept only if the
 measurement shows they help.
 
-- [ ] A repeatable timing run on a large folder tree, compared with `grep -r`
+- [x] A timing of one large file against `grep`: no line, few lines and
+      many lines that match, on short lines and on ordinary ones. It was run
+      by hand, and the numbers are in `DESIGN.md` under "Passing over lines
+      in blocks"
+- [ ] A repeatable timing run on a large file and on a large folder tree,
+      compared with `grep` and `grep -r`. Today every timing is run by
+      hand with scripts in `scratch/`, which git does not keep. Blocks
+      against line by line can be timed only with a switch that is put
+      into the source for it and taken out again
+- [x] Lines that do not match are passed over a block at a time, without
+      being read one by one. A search that no line or few lines match takes
+      the time grep takes, where it took up to 19 times as long
+- [x] With several patterns, a block is searched for all of them in one pass
+- [ ] A pattern with `^` or `$` and no text to look for, such as `^$`,
+      `^\s*$` and `^[0-9]+`, gains from blocks too. Today every line is read
+      for it, because a search of the block took up to 2.3 times as long on
+      lines of 70 bytes. With the one search of a block there is now,
+      `^[0-9]+` took half the time of its lines and `^$` 2.6 times as long
+- [ ] A regex with `\b` gains from blocks in text that is not ASCII. Today a
+      block ends before the first line with a byte outside ASCII
+- [ ] Reading a line costs less where many lines match, and with `-v`.
+      Today each such line is copied out of the read buffer and matched on
+      its own: on short lines, 1.3 times the time grep takes when every
+      line matches and 3 times with `-c` when four lines in ten do
 - [ ] Buffer sizes for reading files and writing output
-- [ ] Matching against a whole block of the file at once and then finding the
-      lines around each match, in place of matching line by line
-- [ ] Parallel search across files, with the output order unchanged
-- [ ] Searching for several patterns in one pass over a line, in place of
-      one pass for each pattern
+- [x] A timing of `-r` on a tree of 6,000 files against `grep -r`. It was
+      run by hand, and the numbers are in `DESIGN.md` under "Searching on
+      several threads"
+- [x] With `-r`, the files found under a folder are searched on several
+      threads, with the output in file-name order as before. On four cores
+      a folder search takes 0.4 times the time it took
+- [ ] The walk of the folders takes less time, or is spread over threads.
+      Today it is on one thread and takes a third of the time of a folder
+      search on one thread, which is most of what is left on four cores.
+      `find` walks the same tree in half the time
+- [x] `-j NUM` (`--threads`) sets the number of threads of a folder
+      search, with the first one counted. `-j 1` searches the files in
+      turn on one thread, and `-j 0` leaves the number to the machine
+- [ ] `-j 2` gains more over `-j 1`. Today it takes 0.8 to 1.0 times as
+      long: the first thread mostly waits while the one other thread
+      searches
+- [ ] Files that are named on the command line are searched on several
+      threads too. Today they are searched in turn, with and without `-r`
+- [x] Whether a line matches any of several patterns takes one search of
+      the line, in place of one for each pattern. With 16 patterns a count
+      takes 0.25 times the time it took, and 1.3 times what one pattern
+      takes
+- [x] With eight patterns or more, the parts of a line are looked for only
+      for the patterns that match the line
+- [ ] The parts of a line take one search with several patterns too. Today
+      `-o` and colours take 1.2 times as long with two patterns as with
+      one and 1.8 times with 16, and a pattern that is on the line is
+      searched for on its own
+- [x] A pattern with `^` or `$` and text that is on many lines, such as
+      `^[a-z]+ the`, takes no longer in blocks than line by line: 0.049 s
+      where it took 0.324 s, on 30 MB. A block where the text is on more
+      than one line in eight is not searched, and its lines are read
+- [x] The lines before a match in a block are searched once, where they
+      were searched twice, for a pattern that cannot match a newline
+- [ ] A pattern with `^` or `$` whose text is on one line in four to
+      eight is searched for in blocks where that is faster. Today the
+      lines are read, and for `^[a-z]+ text` blocks would take 0.6 to 0.8
+      times as long
+- [ ] A pattern with `^` and one or two characters of text, such as
+      `^of`, is searched for in blocks. Today every line is read for it,
+      and a block took half the time
+- [ ] The search knows, and does not guess from timings of a few shapes,
+      which text of a pattern the regex crate looks for in a block. Today
+      a pattern of a shape that was not timed can still take longer in
+      blocks than line by line
+- [ ] With `-i`, two patterns take what one takes. Today they take 1.5
+      times as long where many lines match. More patterns take no longer
+      than two
+- [ ] With `-r`, `-q` opens no file after the one with the first selected
+      line, as before there were threads and as with `-j 1`. Today other
+      threads have opened files ahead by then: 49 of 60 small files that
+      all match, on four cores, where one would do
+- [ ] `-j` above the number of cores costs nothing. Today `-j 8` on four
+      cores took 1.3 and 1.5 times as long as `-j 4` in two timings where
+      no line matches, and about the same where many do. Not looked into
+- [ ] A pattern that is one short piece thousands of times over is found
+      as fast as in grep. Today 20,000 times `a`, with `-F` or without,
+      takes 2.5 s to find in a line that holds it, where grep takes
+      0.6 s, and twice the length takes three to four times as long.
+      Ordinary text of 60,000 characters as the pattern takes 0.09 s
 
 ## 7. Ignore rules and extras
 

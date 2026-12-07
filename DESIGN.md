@@ -77,10 +77,12 @@ built in is in `FEATURES.md`.
   no effect. All of this is what grep does.
 - With `-q` nothing is printed on stdout and the exit code is the result.
   The run ends at the first selected line: the rest of that input is not
-  read and the inputs after it are not opened. The exit code is then 0, even
-  if an input before it could not be read. That input still gets its message
-  on stderr. With no selected line the exit code is 1, or 2 if an input
-  failed. `-q` wins over `-l` and `-c`. All of this is what grep does.
+  read and the inputs after it are not opened, apart from files under a
+  folder that another thread was already searching. The exit code is then
+  0, even if an input before it could not be read. That input still gets
+  its message on stderr. With no selected line the exit code is 1, or 2 if
+  an input failed. `-q` wins over `-l` and `-c`. All of this is what grep
+  does.
 - Standard input is searched when no path is given or the path is `-`. It can
   be mixed with files and is searched in its place among them. Where it needs
   a name, in the file-name prefix and in messages, it is `(standard input)`,
@@ -123,7 +125,8 @@ the order and from hidden files and binary files, which are left out.
   with no files in it, or none that match, is no error and prints nothing,
   also with `-c`.
 - With `-q` the walk ends at the first selected line. The folders after it
-  are not read.
+  are not read, apart from the few that the walk was ahead by. See
+  "Searching on several threads".
 
 The first plan was for a folder to be searched whenever it was named, with no
 flag. That gave way to `-r`.
@@ -427,7 +430,8 @@ How a binary input is detected:
   which can be less.
 - After the first chunk each line is looked at as it is read. The input is
   text up to the first line that holds a NUL, and the lines selected before
-  that line are printed. From that line on it is binary.
+  that line are printed. From that line on it is binary. Lines that are
+  passed over in a block are looked through in the same way.
 - Only a NUL counts. Bytes that are not valid UTF-8 and control characters
   do not make an input binary.
 
@@ -753,7 +757,9 @@ How it is built:
 
 - `matcher.rs` finds the parts of a line: the places of the matches that
   are not empty. With several patterns it keeps the next part of each and
-  looks for one again only when the search has gone past its start.
+  looks for one again only when the search has gone past its start. With
+  eight patterns or more it first asks which of them match the line, and
+  leaves out the others. See "Several patterns".
 - `search.rs` asks for the parts of each line it prints, when the printer
   wants them, and hands them to the printer with the line. It asks only
   for a line that matches: a selected line without `-v`, a context line
@@ -1142,27 +1148,85 @@ About newlines:
 - A regex cannot be spread over several lines with `(?x)`.
 
 `matcher.rs` is handed the pattern arguments. It builds one
-`regex::bytes::Regex` for each pattern in them and tries them in turn on a
-line until one matches. For `-o` it finds the parts of a line that any of
-them matches, as set out in "Only the matching parts".
+`regex::bytes::Regex` for each pattern in them. With more than one pattern
+it builds two more things from all of them, so that a line is searched
+once however many patterns there are:
+
+- A joined regex, `(?:a)|(?:b)`. It matches a line when any of the
+  patterns does, and is what a line is asked about.
+- A `regex::bytes::RegexSet`. One search of a line tells which of the
+  patterns match it. It is asked before the parts of a line are looked for,
+  as set out in "Only the matching parts", so that only the patterns that
+  are on the line are searched for there. It is asked only with eight
+  patterns or more.
+- If the joined regex cannot be built, the set says whether a line
+  matches. If the set cannot be built either, the patterns are tried in
+  turn until one matches, and all of them are searched for parts.
+
+What a line matches, and which parts of it, is the same in each of these
+ways.
+
+Timings by the number of patterns, on a file of 30 MB with lines of 70
+bytes, in seconds, best of 9. All patterns but the last are on no line.
+The last is `the`, which is on 197,046 of the 450,379 lines, or a regex
+that is on about as many. The last column is 16 patterns before there was
+a joined regex or a set:
+
+| Search | 1 | 2 | 4 | 8 | 16 | 256 | 16 before |
+|---|---|---|---|---|---|---|---|
+| `-c`, plain words | 0.043 | 0.045 | 0.049 | 0.048 | 0.056 | 0.060 | 0.228 |
+| `-c`, regexes | 0.055 | 0.062 | 0.059 | 0.062 | 0.062 | 0.069 | 0.323 |
+| `-c -i`, plain words | 0.051 | 0.076 | 0.085 | 0.065 | 0.077 | 0.112 | 0.398 |
+| `-c -v`, no pattern on a line | 0.036 | 0.043 | 0.047 | 0.047 | 0.044 | 0.056 | 0.211 |
+| The lines printed | 0.084 | 0.083 | 0.079 | 0.080 | 0.089 | 0.100 | 0.244 |
+| `-o` | 0.089 | 0.107 | 0.123 | 0.149 | 0.160 | 0.244 | 0.345 |
+| `--color=always` | 0.117 | 0.154 | 0.160 | 0.209 | 0.212 | 0.301 | 0.438 |
+
+With 256 patterns `--color=always` took 1.8 s before. A search where no
+pattern or only a rare one is on a line took 0.012 to 0.020 s before and
+after, for any number of patterns: blocks were searched for all of them at
+once already. The times of one run to the next differ by a tenth.
 
 Reasons:
 
 - A pattern that is wrong is found on its own, so the message can name it and
-  the place in it.
-- Joining the patterns into one regex, as `(?:a)|(?:b)`, lets one pattern
-  reach into the next: a `(?x)` comment swallows the closing bracket, and a
-  group name used in two patterns becomes a duplicate.
-- `regex::bytes::RegexSet` would search for all the patterns in one pass, but
-  it does not say where a match is, which `-o` needs and highlighting will.
-  It stays a candidate for the speed stage.
+  the place in it. That is why there is a regex for each pattern as well.
+- Joining the patterns into one regex lets one pattern reach into the
+  next: a `(?x)` comment swallows the closing bracket, and a group name
+  used in two patterns becomes a duplicate. Such a regex is not built, so
+  the joined regex is there only for patterns that keep to themselves. In
+  its group a pattern keeps its flags.
+- The joined regex is asked first because it is the faster of the two. With
+  256 patterns of plain text a count took 0.059 s with it and 0.099 s with
+  the set.
+- The set does not say where a match is, so the parts of a line still come
+  from the regex of each pattern. The joined regex cannot give them: of two
+  patterns that match at the same place it gives the one that was named
+  first, and the part is the longer of the two.
+- Asking the set takes about as long as looking for eight patterns that
+  are not on the line, one after another: 400 ns for a line of 70 bytes,
+  against 50 ns for a pattern. Below eight patterns it would cost more than
+  it saves.
+- The same joined regex searches blocks, when no pattern has `^` or `$`.
+  See "Passing over lines in blocks".
 
 Consequences:
 
 - The search takes a `Matcher` from `matcher.rs`, not a `Regex`.
-- A line is searched once for each pattern until one matches, so many
-  patterns cost more than one. With one pattern nothing changes.
-- The size limit of a regex applies to each pattern, not to all together.
+- Whether a line matches takes one search, whatever the number of
+  patterns. With one pattern nothing changes.
+- The parts of a line, which `-o` and colours need, cost more with two
+  patterns than with one, a little more for each pattern up to eight, and
+  no more after that. Only the lines that are printed pay it.
+- A pattern that is on the line is still searched for on its own for the
+  parts. A line that all of sixteen patterns match is searched sixteen
+  times for them.
+- Starting up takes longer with many patterns: 1.6 ms with two, 2.2 ms
+  with 16 and 9 ms with 256.
+- The size limit of a regex applies to each pattern, and again to all of
+  them together for the joined regex and the set. Patterns that fit only
+  one by one are searched for one by one, which is slow and nothing says
+  so.
 
 ### Invalid patterns
 
@@ -1243,18 +1307,449 @@ Consequences:
   thousands of letters outside ASCII goes over it and is reported as too big
   to compile. Without `-i` no pattern that fits on a command line does.
 
+## Passing over lines in blocks
+
+Where few lines match, most of the input is lines that are neither selected
+nor printed. They are not read one by one. The search looks through the
+whole lines in the read buffer in one go, passes over the ones that cannot
+match, and reads only the line after them, which is matched as any line is.
+What is printed, and the exit code, are the same as when every line is read.
+
+How the search does it, in `search.rs`:
+
+- A block is the read buffer up to its last `\n`. The matcher says how many
+  lines at the start of it do not match. Those are the clear lines.
+- The clear lines are consumed from the buffer without being split. Their
+  `\n` are counted for the line numbers, and they are looked through for a
+  NUL, which makes the input binary from there as it does in a line that is
+  read.
+- With `-B` or `-C`, the last lines before the one that may match are not
+  passed over. They are read, so that they are held if that line is
+  selected.
+- The line after the clear lines is read and matched the old way. Whether
+  it is selected is settled there, not in the block.
+- Lines are read one by one, as before, while lines are printed after a
+  selected line, with `-v`, and for a line that is longer than the buffer.
+- A block costs a search. Where it passes over fewer than four lines, the
+  search waits before the next block, and twice as long each time that
+  happens again. A block that passes over more halves the wait. So where
+  line after line matches, nearly every line is read as before and blocks
+  are tried only now and then.
+- A block is not searched at all where the matcher says that a search of
+  it would take longer than reading its lines. Then 16 lines are read one
+  by one, and twice as many after each such block in a row. See "Patterns
+  with `^` or `$`" below.
+
+How the matcher does it, in `matcher.rs`:
+
+- All the patterns are joined into one regex, as `(?:a)|(?:b)`, built with
+  the same flags. It is used only to find where a line may match, never to
+  say that one does.
+- A line is matched without what is around it. In a block it has a `\n` on
+  either side. That makes no difference to anything in a regex but an
+  anchor: a `\n` is not a word character, so `\b` holds in the same places.
+  For `^` and `$` the regex for blocks is built with `multi_line`, which
+  makes them the start and the end of each line.
+- So where a pattern matches a line, the regex for blocks matches at the
+  same place in the block. It can match in other places too, such as from
+  the end of one line into the next with `a\s+b`. A line that is only
+  wrongly suspected is read and turned down, which costs time and nothing
+  else.
+- Where no match can have a `\n` in it, `find` gives the leftmost match
+  in the block. No match starts before it, so the lines before the line it
+  starts on are clear. That is one search of those lines.
+- Where a match can have a `\n` in it, as with `a\s+b` or `foo[^,]*`,
+  `shortest_match` finds where the first match ends, and stops there. The
+  lines before the line it ends on are clear if the regex has no match in
+  them, which is asked next, with `shortest_match` again. The regex crate
+  does not promise that `shortest_match` reports the match that ends
+  first: for `a\nb\na|b` it reports the long one, which ends two lines
+  after a line that matches. In that case `find` gives the leftmost match
+  in those lines.
+- What can match a `\n` is told from the characters of the patterns: an
+  escape other than `\d`, `\w`, the word boundaries and an escaped
+  punctuation character, a class that starts with `[^`, a class by name
+  such as `[[:space:]]`, the flag `s`, and a control character, which a
+  range in a class could start at. Plain text with `-F` has none of these.
+  Both ways give lines that are clear, so a pattern that is taken for the
+  wrong kind is searched correctly and more slowly.
+
+Some patterns are not searched for in blocks, and every line is read for
+them as before:
+
+- A pattern with `\A` or `\z`, which are the ends of the input whatever the
+  flags are.
+- A pattern with `^` or `$` and a group that may set the flag `m` or `R`
+  itself, as in `(?-m)^foo`. With `-m` the anchors stay the ends of the
+  input, and with `R` a `$` no longer matches between `\r` and `\n`.
+- A pattern with `^` or `$` and no text that every match has to hold, as in
+  `^$`, `^\s*$` and `^[0-9]+`. This one is for speed and not for the
+  result. See the reasons.
+- Patterns that cannot be joined: two that name a group the same, or one
+  that ends in a `(?x)` comment, which takes in the `)` of its group.
+- One such pattern among several keeps all of them out of blocks.
+
+The matcher goes by the characters of a pattern for this and does not parse
+it. It errs on the side of reading every line: a `^` in a class counts as an
+anchor, and any group that could be setting `m` or `R` counts as doing it.
+
+### Patterns with `^` or `$`
+
+Against one line, the regex crate turns such a pattern down at the first
+byte of the line or at the last, whatever the line holds. In a block it
+looks for text of the pattern and then into each place it finds it. Where
+that text is rare a block is many times faster than its lines, and where it
+is frequent it is slower. So for these patterns the matcher looks at the
+block before it is searched:
+
+- The text of a pattern is three characters or more in a row that stand
+  for themselves and that every match has to hold, as before. It is the
+  text the pattern starts with, after a `^` or not. If it does not start
+  with text, it is the longest text before the first `.*` or `.+`, or the
+  longest there is if none comes before.
+- A pattern that is nothing but text with `^` before it or `$` after it,
+  as `^foo` and `foo$`, is always searched for in blocks.
+- For any other pattern with `^` or `$`, the first 1,024 bytes of the
+  block are looked through for its text. If the text is there more than
+  once for every eight lines, the block is not searched, and the search
+  reads lines as set out above.
+- With several patterns, the texts of all the patterns of that kind are
+  counted together.
+- A pattern with `^` or `$` and no text is not searched for in blocks at
+  all, as before.
+
+Timings with `-c` on a file of 30 MB with lines of 70 bytes, in seconds,
+best of 21. "Lines" is the same search with blocks turned off, by a switch
+that was in the source for these timings only:
+
+| Pattern | Text is on | Before | After | Lines | grep 3.11 |
+|---|---|---|---|---|---|
+| `^[a-z]+ the` | 38% of the lines | 0.324 | 0.049 | 0.053 | 0.78 |
+| `[a-z]+ the$` | 38% | 0.711 | 0.038 | 0.039 | 0.21 |
+| `^[a-z]+ th.*ing$` | 50% | 0.109 | 0.052 | 0.053 | 0.12 |
+| `^.*the$` | 45% | 0.123 | 0.096 | 0.093 | 0.11 |
+| `^the` | 45% | 0.046 | 0.035 | 0.043 | 0.048 |
+| `the$` | 45% | 0.040 | 0.031 | 0.038 | 0.030 |
+| `^[a-z]+ matcher` | 3% | 0.023 | 0.016 | 0.050 | 0.097 |
+| `^SIGPIPE` | 75 lines | 0.013 | 0.011 | 0.043 | 0.011 |
+
+Of 36 patterns with `^` or `$` that were timed this way, none took more
+than 1.07 times what its lines take, which is what two runs differ by. On
+lines of 320 bytes the most was 1.08 times, for `the$`.
+
+Reasons:
+
+- Most of the 0.324 s was one call. The lines before a match were asked
+  about with `is_match`, which for a regex of this kind took 10 to 18
+  times as long as `shortest_match` or `find` over the same lines, when
+  they held no match: 0.45 s against 0.045 s for `^[a-z]+ the`, and 1.03 s
+  against 0.056 s for `[a-z]+ the$`. It is no longer called on a block.
+- With that gone a block still took 0.060 s for `^[a-z]+ the` against
+  0.049 s for its lines, and 0.072 s against 0.038 s for `[a-z]+ the$`.
+  The rest is the places where the text is found: the regex crate goes
+  back and forth from each to see whether a match is there.
+- One place in eight lines is where `[a-z]+ text$` took the same time
+  either way. With the text on 11% of the lines a block took 0.033 s and
+  the lines 0.035 s, and on 16% it was 0.049 s against 0.036 s. For
+  `^[a-z]+ text` the two were equal at one line in four. The lower mark is
+  used for both, so that neither is slower.
+- A look at 1,024 bytes costs 0.2 to 0.5 microseconds, and tells of 14
+  lines of 70 bytes. Reading 16 lines costs about 1.6 microseconds, so
+  that many are read at the least after a block that is not searched. The
+  doubling makes the look next to nothing where the text is frequent all
+  through.
+- The wait after a block that is not searched is kept apart from the wait
+  after a block that passes over too little. With one wait for both, a
+  file where the text was on one line in nine was read line by line from
+  early on to its end, at twice the time blocks take there.
+- A pattern that starts with text and goes on, as `^the.*foo`, was at
+  first always searched for in blocks, like `^the`. On lines of 320 bytes
+  that took 1.7 times as long as the lines, and `^the$` 2.2 times.
+- The regex crate was measured to go by the text before a `.*`: for
+  `^[a-z]+ the.*SIGPIPE` a block took 0.075 s against 0.046 s for the
+  lines, though `SIGPIPE` is on 75 lines. With `^[a-z]+ zzz.*SIGPIPE` it
+  took 0.013 s.
+- `find` in place of `shortest_match` is one search where it was two. It
+  is kept to patterns whose matches stay on a line: for `foo[^,]*` it
+  follows a match to the next comma, across lines, and back.
+- Reading the lines inside the block, without the block search, was tried
+  for these patterns and took what reading them the old way takes.
+
+Consequences:
+
+- A pattern of this kind takes about what its lines take where its text
+  is frequent, and is as fast as before where it is rare.
+- In between, with the text on one line in ten or so, some blocks are
+  searched and some are not, and the time is in between too: 0.033 s for
+  `^[a-z]+ pattern`, against 0.028 s with every block searched and
+  0.049 s with none.
+- For `^[a-z]+ text` with the text on one line in four to eight, blocks
+  would be 1.2 to 1.6 times faster and are not used.
+- Which text the regex crate goes by is not known, only measured for the
+  shapes above. For a pattern of another shape the matcher can count the
+  wrong text, and a block can again take longer than its lines.
+- `^fo` and `^f.o` have no text of three characters and are read line by
+  line. In blocks `^of` took 0.018 s against 0.038 s.
+
+Timings, on a file of 30 MB with warm caches, in seconds, best of 9. Short
+lines are about 8 bytes and ordinary lines about 70.
+
+| Search | Lines | Before | After | grep 3.11 |
+|---|---|---|---|---|
+| No line matches | short | 0.219 | 0.012 | 0.013 |
+| About 100 lines match | short | 0.214 | 0.011 | 0.012 |
+| 0.3% of the lines match | short | 0.212 | 0.019 | 0.033 |
+| 7% of the lines match | short | 0.254 | 0.088 | 0.082 |
+| Every line matches | short | 0.477 | 0.463 | 0.351 |
+| No line matches | ordinary | 0.047 | 0.012 | 0.013 |
+| About 100 lines match | ordinary | 0.046 | 0.014 | 0.012 |
+| 2% of the lines match | ordinary | 0.051 | 0.020 | 0.034 |
+| 43% of the lines match | ordinary | 0.071 | 0.076 | 0.087 |
+| Every line matches | ordinary | 0.082 | 0.090 | 0.078 |
+
+The last two rows of each kind are within what two runs of the same binary
+differ by, which was up to a tenth.
+
+Reasons:
+
+- The cost was per line: about 55 ns for each line read, whatever was on
+  it. On short lines that came to 19 times the time grep takes when nothing
+  matches. A search of the buffer as one text costs per byte, at the speed
+  the regex crate searches for a literal.
+- The lines that may match are still matched line by line, so everything
+  that is said about a line elsewhere in this file holds unchanged: what
+  `^` and `$` are, the `\r`, bytes that are not UTF-8, the parts for `-o`.
+  Only finding the lines that need no look is new.
+- A wrong result would be a line that is passed over though it matches,
+  which shows nowhere. So the regex for blocks is only trusted to say where
+  nothing matches, and a pattern is kept out of blocks whenever its
+  characters leave room for doubt.
+- Joining patterns was turned down for matching lines, in "Several
+  patterns", because a comment or a group name can reach into the next
+  pattern. Both make the joined regex fail to build, and then there is
+  none. One regex for all patterns is one search of the block. With a
+  regex for each, a block that one pattern matches often was searched again
+  and again for the others.
+- `find` alone would do in place of `shortest_match` for every pattern. It
+  follows a match to its end and back to its start, and for a pattern like
+  `foo[^,]*` that is every byte to the next comma, across lines, both
+  ways. That was measured at twice the time of reading every line. So it
+  is used only where a match stays on one line.
+- A regex with `\b`, `\B`, `\<` or `\>` is searched for many times slower
+  once the text has a byte outside ASCII: `\b\d+\b` took 9 times as long on
+  a block as on its lines, in text where one line in twenty had a character
+  outside ASCII. So for such a regex a block ends before the first line
+  with such a byte, and that line is read.
+- Against one line, the regex crate turns a pattern like `^[0-9]+` or
+  `\s+$` down at the first byte of the line, or at the last. In a block
+  every line start is a place to try and there is no text to look for
+  first, so every byte is gone through: `^$` took twice as long on ordinary
+  lines, and `^[A-Z]` 2.3 times. With text to look for that is rare, as in
+  `^foo` and `^\s*foo`, a block is 4 times faster than its lines. Three
+  characters in a row that stand for themselves count as such text.
+- The wait before the next block keeps a search where many lines match at
+  the speed it had. When a block that passed over a single line still
+  counted as worth it, `a` took 1.4 times as long as before on short lines,
+  where it is on four lines in ten, and `a[^,]*` 1.7 times.
+
+Consequences:
+
+- What is printed does not depend on any of this. The same tests pass with
+  blocks and without, and one unit test runs each search both ways.
+- The read buffer and the first chunk are as they were: 8 KiB. A block is
+  never more than that.
+- A search where most lines match gains nothing, and neither does `-v`.
+  Reading a line still costs what it did.
+- A pattern with an anchor and no text is as slow as it was. On short
+  lines `^$` takes twice the time grep takes, and `^[0-9]+` 3.5 times.
+  With `find`, a block for `^[0-9]+` took half the time of its lines on
+  ordinary lines, and for `^$` 2.6 times as long.
+- A pattern that the matcher keeps out of blocks is searched correctly and
+  slowly. Nothing says so.
+- A regex with `\b` gains less in text with many characters outside ASCII,
+  and nothing where every line has one.
+- With several patterns a block is searched once for all of them, and so
+  is a line that is read.
+- `find`, `shortest_match`, `multi_line` and the rules for `^`, `$`, `\A`,
+  `\z`, `\b` and the flags `m` and `R` are things of the `regex` crate
+  that the search now counts on. A table of patterns in `matcher.rs` holds each of
+  them to the result of matching line by line.
+
+## Searching on several threads
+
+With `-r`, the files found under a folder are searched on several threads.
+The output is what it is on one thread, byte for byte and in the same order:
+the lines of each file where the file has its place, and after them what is
+said about the file on stderr.
+
+- One thread walks the folders, hands out the files and writes the output.
+  It is the thread the run started on. The others only search.
+- There is a searching thread for each core but one. With one core there
+  is none, and the files are searched in turn as before. The number
+  follows the cores the process may run on, so `taskset -c 0 minigrep -r
+  ...` searches on one thread.
+- `-j NUM` (`--threads`) sets the number: NUM threads in all, with the
+  first one counted, so NUM - 1 that search. `-j 1` is one thread: the
+  files are searched in turn and no thread is started. See "The number of
+  threads" below.
+- A searching thread prints the lines of a file into memory. When the turn
+  of the file comes, the first thread writes them out, and then reports
+  what there is to report: `binary file matches`, or why the file could not
+  be read.
+- No more than 1 MiB of output is held for one file. A file that prints
+  more is searched again when its turn has come, by the first thread and
+  straight to the output, as every file was before.
+- Files go to the searching threads 16 at a time. For each of those threads
+  two such batches can be waiting for their turn, searched or not, and one
+  more batch is being put together. So the walk runs at most that far ahead
+  of the output: 112 files on four cores.
+- A file that is named on the command line, and standard input, are
+  searched by the first thread when their turn comes, straight to the
+  output. So is every file without `-r`.
+- With `-q`, and when the output pipe is closed, the run ends as before.
+  The searching threads stop after the file they are on, and what they
+  found in files past that point is dropped without a word.
+
+`threads.rs` does the handing out and the putting back in order, and knows
+nothing of files. `main.rs` says which inputs are for the other threads and
+what is done with one. `printer.rs` makes the printers that write into
+memory, and writes what they held.
+
+Timings, on a tree of 6,000 text files of 3 KB on average, given five
+times over so that 30,000 files are searched, with warm caches on four
+cores, in seconds, best of 15:
+
+| Search | One thread | Threads | grep -r |
+|---|---|---|---|
+| No line matches | 0.190 | 0.078 | 0.146 |
+| 375 lines match | 0.178 | 0.076 | 0.139 |
+| 46,665 lines match | 0.222 | 0.110 | 0.227 |
+| 607,380 lines match | 0.441 | 0.216 | 0.426 |
+
+The times of one run to the next differ by a fifth.
+
+Reasons:
+
+- The order of the output is part of what minigrep prints, as set out in
+  "Order", and so is where a message stands among the lines. Holding the
+  output of a file until its turn keeps both, whatever order the files are
+  finished in.
+- The walk stays on one thread because it gives the order. `walkdir` has
+  no walker for several threads, and one that had would hand out the files
+  in no order.
+- A file that is named stays with the first thread so that its lines are
+  written as they are found. It is the one place where a single huge file
+  is likely, and holding its output would cost memory for nothing: it has
+  no file after it to wait for.
+- The limit of 1 MiB keeps the memory bounded whatever the files hold: at
+  most 32 MiB for each searching thread, and that only if every file
+  waiting prints nearly 1 MiB. Without a limit, a folder of logs where most
+  lines match would be held in memory whole. Searching such a file a second
+  time costs at most the search of its first 1 MiB of output, and after it
+  the file is written as fast as it was before.
+- Handing a thread one file at a time was no faster than one thread
+  alone, and up to twice as slow: 0.040 to 0.091 s for the 6,000 files
+  against 0.039 s. Waking a thread costs more than searching a file of
+  3 KB. In batches of 16 the same search takes 0.017 s. Batches of 32 or 64
+  were no faster by more than the runs differ, and hold twice or four times
+  the output.
+- A searching thread for every core was no faster than one fewer, and
+  slower in most runs: the first thread has the walk to do, which is as
+  much work as a searching thread has when the files are small.
+- Each searching thread has its own copy of the matcher. The regex crate
+  keeps the memory a search needs with the regex, and hands it out fastest
+  to the thread that used it first.
+- The threads come from the standard library: scoped threads and channels.
+  `rayon` and `crossbeam` are not in `Cargo.toml`.
+- A panic on a searching thread ends the run with that panic. Without care
+  the first thread would wait for ever for the files that thread had.
+
+Consequences:
+
+- The walk is now what takes the time. Of the 0.039 s that one thread
+  takes for the 6,000 files, 0.013 s is the walk, and it is on one thread.
+  With four cores the search is 2.4 times as fast, not 4. `find` walks the
+  same tree in 0.007 s.
+- Files are opened and read before their turn, and folders are read ahead
+  of the file being written. With `-q` a file after the first selected line
+  can have been read. Nothing is printed or reported of it, and under a
+  folder only regular files are read, so it cannot block.
+- Memory use goes up with the output that waits for its turn. A search of
+  that tree that prints every line peaked at 6.5 MB, against 4.4 MB on one
+  thread.
+- Without `-r`, and for files that are named, nothing changes: one thread.
+- On a Windows console that takes colours only by calls and not by escapes
+  in the output, the files are searched on one thread, since the output of
+  a file cannot be held as bytes.
+- If the system lets no thread be started, the files are searched on one
+  thread. If it lets fewer be started, those are used.
+- The message of a file that cannot be read, and of a binary file that
+  matches, is still written after the lines of the files before it, with
+  the output flushed first.
+
+### The number of threads
+
+- `-j NUM`, `-jNUM`, `--threads NUM` and `--threads=NUM` are the same.
+- NUM counts every thread of the run. Without the flag it is the number of
+  cores, so `-j 4` on four cores is the default.
+- A NUM of 0 leaves the number to the machine, as without the flag. The
+  last `-j` counts, so `-j 0` takes back one given earlier, such as in an
+  alias.
+- A NUM above the number of cores is taken as it is. A NUM above 256, or
+  too big to hold, stands for 256.
+- Anything that is not a whole number of 0 or more is wrong usage, with
+  exit code 2:
+  `minigrep: invalid value 'x' for '--threads <NUM>': not a number of threads; try 'minigrep --help'`.
+- The output, the messages and the exit code are the same for every NUM.
+- Without `-r`, and for files that are named, `-j` changes nothing.
+
+Reasons:
+
+- `-j` and `--threads` are ripgrep's names, and `-j` is what `make` has.
+  grep has no such flag, and uses neither name for anything else.
+- NUM counts the first thread so that `-j 1` says what it does: one
+  thread. Counting only the threads that search would make that `-j 0`.
+- A NUM of 0 is the default in ripgrep too.
+- The bound of 256 is there because each searching thread has a matcher of
+  its own and can hold up to 32 MiB of output. More threads than cores can
+  help where reading a file is slow, as on a network disk, so the bound is
+  not the number of cores.
+- A NUM above the bound is not an error, as a NUM too big for `-m` and
+  `-C` is not one.
+
+Consequences:
+
+- `-j 1` takes the time that `taskset -c 0` took before there was a flag.
+  For the tree of the timings above, on four cores, in seconds, best of
+  25:
+
+  | Search | `-j 1` | `-j 2` | `-j 3` | `-j 4` | `-j 8` |
+  |---|---|---|---|---|---|
+  | No line matches | 0.179 | 0.145 | 0.077 | 0.060 | 0.093 |
+  | 375 lines match | 0.177 | 0.168 | 0.077 | 0.069 | 0.096 |
+  | 46,665 lines match | 0.212 | 0.205 | 0.107 | 0.102 | 0.099 |
+  | 607,380 lines match | 0.459 | 0.397 | 0.242 | 0.209 | 0.212 |
+
+- `-j 2` gains little over `-j 1`: it takes 0.8 to 1.0 times as long. Its
+  one searching thread does the work, and the first thread mostly waits
+  for it.
+- More threads than cores gain nothing on a disk that is in the cache.
+  Where no line matches, `-j 8` took 1.5 times as long as `-j 4` here and
+  1.3 times in a later timing. That is open in `FEATURES.md`.
+
 ## Layout
 
-One binary crate with six flat modules. There is no lib crate.
+One binary crate with seven flat modules. There is no lib crate.
 
 | File | Holds | Crate it owns |
 |---|---|---|
-| `src/main.rs` | `main() -> ExitCode`: parse arguments, call `run()`, print errors. `run()` opens and searches the inputs in turn, works out the exit code and treats a broken pipe as a quiet exit. Kept thin. | `anyhow` |
+| `src/main.rs` | `main() -> ExitCode`: parse arguments, call `run()`, print errors. `run()` opens and searches the inputs, each in its turn or ahead of it on another thread, works out the exit code and treats a broken pipe as a quiet exit. Kept thin. | `anyhow` |
 | `src/cli.rs` | The clap `Args` struct, and turning it into plain option structs. | `clap` |
 | `src/walk.rs` | The one function that turns the paths on the command line into a sorted stream of inputs to search: standard input, a file that was named or found under a folder, or a folder that could not be read. It decides what `-`, a folder and no path at all stand for, which files under a folder are left out, and says when a folder is all that is searched, which turns the file-name prefix on. It is built once, from options that can hold a glob with a mistake in it. | `walkdir`, `ignore` |
-| `src/matcher.rs` | Building the `Matcher` from the pattern argument and flags: one `regex::bytes::Regex` for each pattern. Telling whether a line matches, and which parts of it do. | `regex` |
-| `src/search.rs` | All line handling: reading bytes, splitting lines, stripping the line terminator, binary detection, invert, count, context, asking for the parts of a line, the limit on selected lines. | none |
-| `src/printer.rs` | Output: `path:line:text`, the parts of a line each on a line of its own, the `--` between groups, headings, colour and when to use it, writing bytes. | `termcolor` |
+| `src/matcher.rs` | Building the `Matcher` from the pattern argument and flags: one `regex::bytes::Regex` for each pattern, and for several patterns a joined regex and a `RegexSet` that search a line or a block of lines for all of them at once. Telling whether a line matches, which parts of it do, and which lines at the start of a block do not. | `regex` |
+| `src/search.rs` | All line handling: reading bytes, splitting lines, passing over lines in blocks, stripping the line terminator, binary detection, invert, count, context, asking for the parts of a line, the limit on selected lines. | none |
+| `src/printer.rs` | Output: `path:line:text`, the parts of a line each on a line of its own, the `--` between groups, headings, colour and when to use it, writing bytes. Printing the lines of a file into memory, and writing them out later. | `termcolor` |
+| `src/threads.rs` | Working on items on several threads and handing back what came of each in the order of the items. It knows nothing of files or searching. | none |
 
 Rules:
 
@@ -1274,10 +1769,15 @@ Rules:
   `search.rs` finds them only then.
 - Only `printer.rs` names `termcolor`. It makes the printer for standard
   output, and decides there whether to colour.
-- `walk.rs` opens no file and reads a folder only when the search gets to
-  it, so `-q` can stop the walk. `main.rs` opens the files it is handed.
-- All six module files exist from the start. A module stays empty until the
-  stage that needs it.
+- `walk.rs` opens no file and reads a folder only when it is asked for the
+  next input, so `-q` can stop the walk. `main.rs` opens the files it is
+  handed.
+- Only `main.rs` and `threads.rs` know that there are threads. A searching
+  thread calls `search.rs` with a printer of its own, and nothing in
+  `search.rs`, `matcher.rs` or `printer.rs` is shared between two threads
+  while it is being changed.
+- Six module files exist from the start, and a module stays empty until the
+  stage that needs it. `threads.rs` came with the speed stage.
 
 ### Why no lib crate
 
@@ -1316,6 +1816,13 @@ lines into a `lib.rs`.
   binary, and so does one in a line read after that. See "Binary files".
 - **Line splitting.** `read_until(b'\n', ...)` into a reused buffer. `memchr`
   and `bstr` are not direct dependencies.
+- **Handing work to threads and keeping the order.** `threads.rs`, on scoped
+  threads and channels from the standard library. See "Searching on several
+  threads".
+- **Counting newlines and looking for a NUL in a block.** Both go through
+  the bytes in short pieces, in a form the compiler turns into steps of many
+  bytes. Counting with `filter().count()` and looking with `contains()` took
+  more time than the search of the block itself.
 
 ## Testing
 
@@ -1328,27 +1835,48 @@ Unit tests never touch the disk and never start a process.
   through, the context cases (overlapping windows, adjacent matches, start
   and end of file, the `--` separator), `-o` alone, with invert and with
   context, and `-m`: where reading stops, the count, invert, and the lines
-  after the last selected line. Input is in-memory bytes.
+  after the last selected line. Input is in-memory bytes. For lines passed
+  over in blocks: one test runs a table of patterns, options, inputs and
+  buffer sizes with blocks and without and holds the two to the same
+  output, and others cover line numbers, the lines before a selected line,
+  a NUL in a line that is passed over, the end of the input, and when the
+  next block is tried.
 - `printer.rs`: with and without file name and line numbers, context lines,
   where the `--` comes within a file and between files, the parts of a line
   and a line with none, several matches on one line.
   `termcolor::NoColor<Vec<u8>>` gives plain output and
-  `termcolor::Ansi<Vec<u8>>` gives the exact escape bytes.
+  `termcolor::Ansi<Vec<u8>>` gives the exact escape bytes. Output that is
+  held in memory is held to what the same lines give when they are printed
+  in their place, with colours and without.
 - `matcher.rs`: a table of flag-to-behaviour cases, a table of cases for each
   part of the pattern syntax, what matches on a line that is not valid UTF-8,
   invalid patterns returning their place and reason, several patterns in
   one argument, and plain text with `-F`: each special character taken as
   itself, with `-i`, and with bytes that are not valid UTF-8. The parts of a
   line: left to right, none empty or overlapping, anchors, and which part
-  comes next with several patterns.
+  comes next with several patterns. For several patterns: which lists are
+  joined and which have a set, and for 21 lists of patterns that the
+  joined regex and the set say of each line what the patterns say one by
+  one. For blocks: a table of patterns, with
+  every kind of anchor, flag, word boundary and match across lines, where
+  no line that matches may be among the lines called clear, and tables of
+  which patterns are searched for in blocks at all, of the text of a
+  pattern with `^` or `$`, of how frequent a text has to be for a block
+  not to be searched, and of which patterns can match a `\n`.
 - `cli.rs`: clap's `debug_assert()` on the argument definition, and a few
   `try_parse_from` cases for defaults and conflicting flags, such as `-C`
   with `-A`. For `-NUM`: what the arguments are rewritten to, and which
-  digits are left alone.
+  digits are left alone. For `-j`: each way to write it, a NUM of 0, and
+  a NUM above the bound.
 - `walk.rs`: tables of cases for the globs: what a glob matches, each part
   of the syntax, the globs that cannot be used, and which files are searched
   when `--include` and `--exclude` come together. The walking itself has no
   unit tests, since it needs a disk, and is covered end to end.
+- `threads.rs`: the order of what is handed back, with items that take
+  different times, for several numbers of threads and of items. An item
+  that is not for a thread keeps its place. How far ahead items are taken,
+  that a break ends the run, and that a panic on either side is passed on
+  and does not hang. The items are numbers.
 - `main.rs` has no unit tests. It is covered end to end.
 
 ### End-to-end tests, running the binary
@@ -1358,6 +1886,7 @@ gets one test; combinations stay in the unit tests.
 
 - Exit codes 0, 1 and 2, including exit 2 when one file fails and the others
   are searched.
+- A file many times the size of the read buffer with a few lines that match.
 - stdout and stderr separation.
 - Stdin, with no path and with `-`.
 - Binary files: the message in place of the lines, a NUL on either side of
@@ -1374,7 +1903,14 @@ gets one test; combinations stay in the unit tests.
   directly, no path at all, file-name prefixes, sorted order,
   symlinks named and found, a socket, a folder that cannot be read, and the
   file the output goes to. These tests stay unchanged through the `walkdir` to
-  `ignore` swap.
+  `ignore` swap. A tree of 400 files, which is many times what one thread
+  is handed at a time: the order of the output in each mode, the `--`
+  between files, a file with more output than is held in memory, messages
+  on stderr in their place among the lines, and named files and standard
+  input between two folders.
+- `-j`: the same output on that tree for eight numbers of threads, how
+  many threads there are for each way to write the flag, a run without
+  `-r`, and a NUM that is not a number.
 - Context lines: each of `-A`, `-B` and `-C`, the prefixes of a context
   line, the `--` between groups and between files, groups that touch, a NUM
   of 0, standard input, a folder, a file that turns binary, and a NUM that
@@ -1391,8 +1927,8 @@ gets one test; combinations stay in the unit tests.
   with `-o`, with `-c` and with `-l`.
 - Byte-exact output for a file with invalid UTF-8, compared as `&[u8]`. The
   `predicates` string checks only work on valid UTF-8.
-- Broken pipe: one test that closes stdout early, written with `std::process`
-  because `assert_cmd` always reads all output.
+- Broken pipe: tests that close stdout early, for a file and for a folder,
+  written with `std::process` because `assert_cmd` always reads all output.
 
 ### Layout of `tests/`
 
@@ -1432,6 +1968,18 @@ Turning colour on because stdout is a real terminal, and `NO_COLOR` and
 piped output. Both were checked by hand, with minigrep run on a
 pseudo-terminal.
 
+A system that lets no thread be started. Setting that limit takes `libc`.
+It was checked by hand, with the limit set from a script: the output was
+that of one thread.
+
+How many threads there are is counted only on Linux, where `/proc` has
+them, and only if there is a `mkfifo` command to make the pipe the test
+needs. Elsewhere the tests of `-j` compare the output and nothing more.
+
+Which threads a test of a folder search without `-j` runs on goes with the
+machine. On one core the same tests pass on one thread, which was checked
+with `taskset -c 0`.
+
 ## What minigrep won't do
 
 - **UTF-16 or other encodings.** There is no encoding crate. Files are
@@ -1447,9 +1995,7 @@ pseudo-terminal.
 
 ## Not decided yet
 
-- Whether search becomes parallel, and how. Search is single-threaded until
-  the speed stage, and parallel search is looked at there. The walker is still
-  `walkdir` at that stage, which has no parallel walker, so it would mean
-  worker threads from the standard library fed by the single-threaded walk.
-  `ignore`'s parallel walker only becomes an option after the walker swap.
-  Either way the output order must not change.
+- Whether the walk is spread over threads too, and how the order is kept
+  then. It is what takes the time in a folder search now. `ignore`'s walker
+  for several threads becomes an option with the walker swap, and it hands
+  out the files in no order.

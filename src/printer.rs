@@ -4,8 +4,9 @@ use std::io::{self, IsTerminal};
 use std::ops::Range;
 use std::path::Path;
 
-use termcolor::{BufferedStandardStream, Color, ColorChoice, ColorSpec, WriteColor};
+use termcolor::{Ansi, BufferedStandardStream, Color, ColorChoice, ColorSpec, NoColor, WriteColor};
 
+#[derive(Clone, Copy)]
 pub struct Options {
     /// Print the name of the file before each line.
     pub file_name: bool,
@@ -90,6 +91,116 @@ impl Printer<BufferedStandardStream> {
     }
 }
 
+/// Makes printers that write into memory what the printer it came from
+/// would write itself. With one, the output of a file can be put together
+/// on another thread and written when its turn comes.
+#[derive(Clone, Copy)]
+pub struct Holder {
+    options: Options,
+    colored: bool,
+    limit: usize,
+}
+
+impl Holder {
+    /// A printer for the lines of the file at `path`.
+    pub fn printer(&self, path: &Path) -> Printer<Memory> {
+        let bytes = Limited {
+            bytes: Vec::new(),
+            limit: self.limit,
+        };
+        let out = match self.colored {
+            true => Memory(Escapes::Colored(Ansi::new(bytes))),
+            false => Memory(Escapes::Plain(NoColor::new(bytes))),
+        };
+        let mut printer = Printer::new(out, self.options);
+        printer.begin_file(path);
+        printer
+    }
+}
+
+impl Printer<Memory> {
+    /// What was written, to be handed to `write_held`.
+    pub fn into_held(self) -> Held {
+        let bytes = match self.out.0 {
+            Escapes::Plain(out) => out.into_inner().bytes,
+            Escapes::Colored(out) => out.into_inner().bytes,
+        };
+        Held {
+            bytes,
+            any_line: self.any_line,
+        }
+    }
+}
+
+/// The output of one file, held in memory.
+pub struct Held {
+    bytes: Vec<u8>,
+    /// Whether a line of the file was written, as for `Printer::any_line`.
+    any_line: bool,
+}
+
+/// Where a printer made by a `Holder` writes: into memory, with the escapes
+/// for the colours if the output has them. A write that would hold more
+/// than the limit fails.
+pub struct Memory(Escapes);
+
+enum Escapes {
+    Plain(NoColor<Limited>),
+    Colored(Ansi<Limited>),
+}
+
+struct Limited {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.bytes.len() + bytes.len() > self.limit {
+            return Err(io::Error::new(io::ErrorKind::Other, "too much to hold in memory"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::Write for Memory {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Escapes::Plain(out) => out.write(bytes),
+            Escapes::Colored(out) => out.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl WriteColor for Memory {
+    fn supports_color(&self) -> bool {
+        matches!(self.0, Escapes::Colored(_))
+    }
+
+    fn set_color(&mut self, spec: &ColorSpec) -> io::Result<()> {
+        match &mut self.0 {
+            Escapes::Plain(out) => out.set_color(spec),
+            Escapes::Colored(out) => out.set_color(spec),
+        }
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            Escapes::Plain(out) => out.reset(),
+            Escapes::Colored(out) => out.reset(),
+        }
+    }
+}
+
 impl<W: WriteColor> Printer<W> {
     pub fn new(out: W, options: Options) -> Self {
         Printer {
@@ -108,6 +219,32 @@ impl<W: WriteColor> Printer<W> {
         self.file_name
             .extend_from_slice(path.as_os_str().as_encoded_bytes());
         self.last_line = None;
+    }
+
+    /// What it takes to print the lines of a file into memory, no more than
+    /// `limit` bytes of them, and write them here later with `write_held`.
+    /// `None` when that cannot be done: on a Windows console the colours
+    /// are not bytes in the output but calls made while it is written.
+    pub fn holder(&self, limit: usize) -> Option<Holder> {
+        (!self.out.is_synchronous()).then(|| Holder {
+            options: self.options,
+            colored: self.out.supports_color(),
+            limit,
+        })
+    }
+
+    /// Writes the output of a file that was held in memory. It comes out as
+    /// if the file had been printed here, after the files before it.
+    pub fn write_held(&mut self, held: &Held) -> io::Result<()> {
+        // The first line of a file starts a group. Its printer could not
+        // know of the files before it.
+        if held.any_line {
+            if self.options.group_separator && self.any_line {
+                self.group_separator()?;
+            }
+            self.any_line = true;
+        }
+        self.out.write_all(&held.bytes)
     }
 
     /// Whether the places of the parts of a line that match are of use: to
@@ -175,14 +312,18 @@ impl<W: WriteColor> Printer<W> {
         // of the file.
         let follows_last = self.last_line.is_some_and(|last| last + 1 == number);
         if self.options.group_separator && self.any_line && !follows_last {
-            self.out.set_color(&self.colors.separator)?;
-            self.out.write_all(GROUP_SEPARATOR)?;
-            self.out.reset()?;
-            self.out.write_all(b"\n")?;
+            self.group_separator()?;
         }
         self.last_line = Some(number);
         self.any_line = true;
         Ok(())
+    }
+
+    fn group_separator(&mut self) -> io::Result<()> {
+        self.out.set_color(&self.colors.separator)?;
+        self.out.write_all(GROUP_SEPARATOR)?;
+        self.out.reset()?;
+        self.out.write_all(b"\n")
     }
 
     fn line_prefix(&mut self, number: u64, after_prefix: &[u8]) -> io::Result<()> {
@@ -755,5 +896,183 @@ mod tests {
             print_files(false, &[(path, b"foo\n")]),
             b"caf\xe9 \n.txt:foo\n"
         );
+    }
+
+    /// Prints the lines of each file in turn, as `print_groups` does, with
+    /// the first two characters of a selected line as its part. With `hold`,
+    /// every second file is printed into memory first, and all of those
+    /// before anything is written, as when they are searched on other
+    /// threads.
+    fn print_held<W: WriteColor>(
+        mut out: W,
+        options: Options,
+        files: &[(&str, &[(Kind, u64)])],
+        hold: bool,
+    ) -> W {
+        fn print<W: WriteColor>(printer: &mut Printer<W>, lines: &[(Kind, u64)]) {
+            for &(kind, number) in lines {
+                match kind {
+                    Selected => printer.selected(number, b"foo\n", &[0..2]).unwrap(),
+                    Context => printer.context(number, b"bar\n", &[]).unwrap(),
+                }
+            }
+        }
+
+        let mut printer = Printer::new(&mut out, options);
+        let holder = printer.holder(usize::MAX).unwrap();
+        let mut held = Vec::new();
+        for &(path, lines) in files.iter().step_by(2).filter(|_| hold) {
+            let mut printer = holder.printer(Path::new(path));
+            print(&mut printer, lines);
+            held.push(printer.into_held());
+        }
+        let mut held = held.iter();
+        for (number, &(path, lines)) in files.iter().enumerate() {
+            if hold && number % 2 == 0 {
+                printer.write_held(held.next().unwrap()).unwrap();
+            } else {
+                printer.begin_file(Path::new(path));
+                print(&mut printer, lines);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn output_held_in_memory_is_written_as_if_it_had_been_printed_in_its_place() {
+        let files: &[(&str, &[(Kind, u64)])] = &[
+            ("a.txt", &[(Selected, 1), (Context, 2), (Selected, 7)]),
+            ("b.txt", &[(Context, 3), (Selected, 4)]),
+            ("none.txt", &[]),
+            ("none.txt", &[]),
+            ("c.txt", &[(Selected, 5)]),
+            ("none.txt", &[]),
+            ("d.txt", &[(Selected, 6), (Selected, 9)]),
+            ("e.txt", &[(Context, 1)]),
+            ("f.txt", &[(Selected, 2)]),
+        ];
+        // The files that are held come first, last, and one after another.
+        for files in [files, &files[1..], &files[..8], &files[2..4], &[]] {
+            for options in [
+                grouped(true, true),
+                grouped(false, false),
+                parts_only(true, false),
+                Options {
+                    group_separator: false,
+                    ..grouped(true, true)
+                },
+            ] {
+                let held = print_held(NoColor::new(Vec::new()), options, files, true);
+                let in_place = print_held(NoColor::new(Vec::new()), options, files, false);
+                assert_eq!(
+                    String::from_utf8(held.into_inner()),
+                    String::from_utf8(in_place.into_inner())
+                );
+                let held = print_held(Ansi::new(Vec::new()), options, files, true);
+                let in_place = print_held(Ansi::new(Vec::new()), options, files, false);
+                assert_eq!(
+                    String::from_utf8(held.into_inner()),
+                    String::from_utf8(in_place.into_inner())
+                );
+            }
+        }
+        // Not by both being empty.
+        let held = print_held(Ansi::new(Vec::new()), grouped(true, false), &files[..2], true);
+        let prefix = |path: &str, after: &str| format!("{FILE}{path}{END}{SEPARATOR}{after}{END}");
+        let selected = format!("{MATCH}fo{END}o\n");
+        assert_eq!(
+            String::from_utf8(held.into_inner()).unwrap(),
+            [
+                prefix("a.txt", ":") + &selected,
+                prefix("a.txt", "-") + "bar\n",
+                format!("{SEPARATOR}--{END}\n"),
+                prefix("a.txt", ":") + &selected,
+                format!("{SEPARATOR}--{END}\n"),
+                prefix("b.txt", "-") + "bar\n",
+                prefix("b.txt", ":") + &selected,
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn count_and_file_name_can_be_held_and_start_no_group() {
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, grouped(true, false));
+        let holder = printer.holder(usize::MAX).unwrap();
+        printer.begin_file(Path::new("a.txt"));
+        printer.selected(1, b"foo\n", &[]).unwrap();
+        let mut held = holder.printer(Path::new("b.txt"));
+        held.count(3).unwrap();
+        held.file_name_only().unwrap();
+        printer.write_held(&held.into_held()).unwrap();
+        printer.begin_file(Path::new("c.txt"));
+        printer.selected(1, b"foo\n", &[]).unwrap();
+        assert_eq!(out.into_inner(), b"a.txt:foo\nb.txt:3\nb.txt\n--\nc.txt:foo\n");
+    }
+
+    #[test]
+    fn printer_into_memory_wants_parts_when_the_output_does() {
+        let plain = |options: Options| {
+            let printer = Printer::new(NoColor::new(Vec::new()), options);
+            let holder = printer.holder(usize::MAX).unwrap();
+            holder.printer(Path::new("a.txt")).wants_parts()
+        };
+        let colored = |options: Options| {
+            let printer = Printer::new(Ansi::new(Vec::new()), options);
+            let holder = printer.holder(usize::MAX).unwrap();
+            holder.printer(Path::new("a.txt")).wants_parts()
+        };
+        assert!(!plain(grouped(true, true)));
+        assert!(plain(parts_only(true, true)));
+        assert!(colored(grouped(true, true)));
+    }
+
+    #[test]
+    fn printer_into_memory_fails_at_the_write_that_goes_over_its_limit() {
+        for colored in [false, true] {
+            let options = grouped(false, false);
+            let holder = match colored {
+                false => Printer::new(NoColor::new(Vec::new()), options).holder(8),
+                true => Printer::new(Ansi::new(Vec::new()), options).holder(8),
+            };
+            let mut printer = holder.unwrap().printer(Path::new("a.txt"));
+            printer.selected(1, b"foo\n", &[]).unwrap();
+            printer.selected(2, b"bar\n", &[]).unwrap();
+            assert!(printer.selected(3, b"\n", &[]).is_err());
+            assert!(printer.selected(4, b"\n", &[]).is_err());
+            assert_eq!(printer.into_held().bytes, b"foo\nbar\n");
+        }
+    }
+
+    #[test]
+    fn output_cannot_be_held_for_a_writer_that_colors_by_calls() {
+        /// A writer like a Windows console.
+        struct Console(NoColor<Vec<u8>>);
+        impl io::Write for Console {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl WriteColor for Console {
+            fn supports_color(&self) -> bool {
+                true
+            }
+            fn set_color(&mut self, _: &ColorSpec) -> io::Result<()> {
+                Ok(())
+            }
+            fn reset(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_synchronous(&self) -> bool {
+                true
+            }
+        }
+
+        let console = Console(NoColor::new(Vec::new()));
+        assert!(Printer::new(console, grouped(true, true)).holder(usize::MAX).is_none());
     }
 }

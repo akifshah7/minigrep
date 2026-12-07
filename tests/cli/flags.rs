@@ -451,6 +451,55 @@ fn e_works_with_each_of_the_other_flags() {
         .stderr("");
 }
 
+// Ten patterns, most of which are on no line. That many are looked for all
+// at once, and the output is what looking for each of them gives.
+#[test]
+fn e_given_many_times_works_with_each_of_the_other_flags() {
+    let dir = dir();
+    let content = "one fish\ntwo birds\nRed Fish\nblue cat\na dogfish\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    let patterns = ["zebra", "fish", "yak", "cat", "newt", "dog", "dogf", "emu", "^two", "gnu"];
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "one fish\ntwo birds\nblue cat\na dogfish\n"),
+        (&["-i"], content),
+        (&["-v"], "Red Fish\n"),
+        (&["-c"], "4\n"),
+        (&["-vc"], "1\n"),
+        (&["-n", "-A", "1"], "1:one fish\n2:two birds\n3-Red Fish\n4:blue cat\n5:a dogfish\n"),
+        // Of `dog` and `dogf`, which start together, the longer one. The
+        // `fish` after it starts inside that part.
+        (&["-o"], "fish\ntwo\ncat\ndogf\n"),
+        (&["-oin"], "1:fish\n2:two\n3:Fish\n4:cat\n5:dogf\n"),
+        (
+            &["--color=always"],
+            "one \x1b[1m\x1b[31mfish\x1b[0m\n\x1b[1m\x1b[31mtwo\x1b[0m birds\n\
+             blue \x1b[1m\x1b[31mcat\x1b[0m\na \x1b[1m\x1b[31mdogf\x1b[0mish\n",
+        ),
+    ];
+    for &(flags, expected) in cases {
+        let mut command = minigrep(&dir);
+        command.args(flags);
+        for pattern in patterns {
+            command.args(["-e", pattern]);
+        }
+        command.arg("a.txt").assert().success().stdout(expected.to_string()).stderr("");
+        // The same patterns as the lines of one argument.
+        minigrep(&dir)
+            .args(flags)
+            .args([&patterns.join("\n"), "a.txt"])
+            .assert()
+            .success()
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    // None of them is on a line.
+    let mut command = minigrep(&dir);
+    for pattern in ["zebra", "yak", "newt", "emu", "gnu", "eel", "ox", "ram", "hen"] {
+        command.args(["-e", pattern]);
+    }
+    command.arg("a.txt").assert().code(1).stdout("").stderr("");
+}
+
 #[test]
 fn e_with_newlines_in_a_pattern_adds_each_line_as_a_pattern() {
     let dir = dir();

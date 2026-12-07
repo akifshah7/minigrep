@@ -4,6 +4,334 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### Stage 6 so far, checked over at the end of the day (2026-12-07)
+
+No change to the code. The day's work is the five "Speed" entries below,
+each written when its change was done: lines passed over in blocks, a
+folder searched on several threads, `-j`, several patterns in one pass,
+and patterns with `^` or `$`. This entry is the check at the end.
+
+#### Checked
+
+- The whole test suite passes: 273 unit tests and 241 end-to-end tests.
+  It was run five times on four cores and once on one core, and no test
+  failed in any run. Nothing had to be fixed. The build gives no warning.
+- 23 of the 25 open items of stages 1 to 5 in `FEATURES.md` were run
+  again, and each is still open. The two left out are
+  standard input that is also the output, which fills the disk, and the
+  test of colour on a terminal.
+- The items of stage 6 that are ticked are the ones the five entries
+  below report as done. No other item could be ticked.
+
+#### Changed
+
+- `FEATURES.md`, stage 2: the item that `-q` does not open the inputs
+  after the first match now says that the files under a folder are the
+  exception.
+- `FEATURES.md`, stage 3: the open item on `-F` with `-i` now names `k`
+  and `s` next to the letters outside ASCII. 60,000 times either is
+  turned down as too big, and 60,000 times `a` is not.
+- `FEATURES.md`, stage 6: the open item on a repeatable timing run now
+  covers the one file as well as the tree, and says how timings are run
+  today.
+- `DESIGN.md`, "The number of threads": what `-j 8` took against `-j 4`.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`. Nothing was changed for them.
+
+- With `-i`, two patterns take 1.5 times as long as one where many lines
+  match. The entry on several patterns had this and `FEATURES.md` did not.
+- With `-r` and `-q`, files after the first selected line are opened by
+  the other threads: 49 of 60 small files that all match, counted with
+  `strace` on four cores. With `-j 1`, and for files that are named, it is
+  the one file. The entry on threads had this under "Changed" only.
+- `-j 8` on four cores took 1.5 times as long as `-j 4` where no line
+  matches in the table of the entry on `-j`, and 1.3 times when it was
+  timed again for this check. Where many lines match the two took about
+  the same. It was not looked into.
+- A pattern that is one short piece thousands of times over is slow to
+  find in a line that holds it: 20,000 times `a` takes 2.5 s where grep
+  takes 0.6 s, with `-F` or without, and with `-v` too, so it is not the
+  blocks. 5,000, 10,000 and 20,000 times `é` with `-i` took 0.46 s, 1.4 s
+  and 5.1 s. Ordinary text of 60,000 characters as the pattern takes
+  0.09 s, where grep takes 2.2 s with `-i`. This came up while the item
+  on `-F` was run again. Whether it was so before today was not measured.
+
+### Speed: a pattern with `^` or `$` is no slower in blocks than line by line (2026-12-07)
+
+An item of stage 6 of `FEATURES.md`, found in the timings of several
+patterns. `^[a-z]+ the` took 0.31 s on a file of 30 MB where reading every
+line takes 0.05 s: passing over lines in blocks made it six times slower.
+
+#### Changed
+
+- The lines before a match in a block are no longer asked about with
+  `is_match`. For a pattern of this kind the regex crate took 10 to 18
+  times as long to say that lines hold no match that way as with `find`
+  or `shortest_match`. That was most of the 0.31 s.
+- For a pattern that cannot match a newline, a block is searched once with
+  `find`, where it was searched twice. This holds for every such pattern,
+  with an anchor or not, and for plain text with `-F`.
+- For a pattern with `^` or `$` that is more than its text, the first
+  1,024 bytes of a block are looked through for that text. Where it is
+  there more than once for every eight lines, the block is not searched
+  and its lines are read: 16 of them, and twice as many after each such
+  block in a row.
+- What is selected and printed is the same.
+- With `-c` on a file of 30 MB with lines of 70 bytes, in seconds. "Lines"
+  is the same search with blocks turned off, by a switch that was in the
+  source for these timings only:
+
+  | Pattern | Before | After | Lines | grep 3.11 |
+  |---|---|---|---|---|
+  | `^[a-z]+ the` | 0.324 | 0.049 | 0.053 | 0.78 |
+  | `[a-z]+ the$` | 0.711 | 0.038 | 0.039 | 0.21 |
+  | `^[a-z]+ th.*ing$` | 0.109 | 0.052 | 0.053 | 0.12 |
+  | `^.*the$` | 0.123 | 0.096 | 0.093 | 0.11 |
+  | `^the` | 0.046 | 0.035 | 0.043 | 0.048 |
+  | `^[a-z]+ matcher` | 0.023 | 0.016 | 0.050 | 0.097 |
+  | `^SIGPIPE` | 0.013 | 0.011 | 0.043 | 0.011 |
+
+- Of 36 patterns with `^` or `$` that were timed against their lines, none
+  took more than 1.07 times as long, which is what two runs differ by. On
+  lines of 320 bytes the most was 1.08 times.
+- Searches without `^` or `$` take what they took, within what two runs
+  differ by.
+- `DESIGN.md` has the rules and the reasons under "Passing over lines in
+  blocks", in "Patterns with `^` or `$`".
+- Unit tests in `matcher.rs`: the text of a pattern, how frequent it has
+  to be, which patterns can match a newline. In `search.rs`: the wait
+  after a block that is not searched, and five such patterns in the test
+  that runs each search with blocks and without. An end-to-end test in
+  `basic.rs` on a file where the text is frequent in one half and rare in
+  the other.
+- `FEATURES.md` has the item ticked, and new ones for what is left.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`.
+
+- With the text on one line in four to eight, blocks would be faster for
+  `^[a-z]+ text` and the lines are read.
+- `^of` has too little text to count and is read line by line. A block
+  took half the time.
+- Which text the regex crate looks for in a block was measured for the
+  shapes that were timed, and is not known. A pattern of another shape
+  can still take longer in blocks than its lines.
+- `^[0-9]+`, which is read line by line for having no text, took half the
+  time in blocks with the one search there is now. `^$` took 2.6 times as
+  long, so the rule stays.
+
+### Speed: several patterns are searched for in one pass (2026-12-06)
+
+An item of stage 6 of `FEATURES.md`. With `-e a -e b`, or patterns on
+several lines of one argument, a line that was read was searched once for
+each pattern until one matched. Sixteen patterns took three to eight
+times as long as one wherever many lines were read.
+
+#### Changed
+
+- Whether a line matches takes one search of the line for any number of
+  patterns. They are joined into one regex, `(?:a)|(?:b)`, which is asked
+  in place of each pattern in turn.
+- For `-o` and for colours, with eight patterns or more, a
+  `regex::bytes::RegexSet` first tells which patterns match the line, and
+  only those are searched for its parts. With fewer patterns that would
+  cost more than it saves.
+- What is selected and what is printed is the same as before, also which
+  part comes first where two patterns match at one place.
+- Patterns that cannot be joined, such as two that name a group the same,
+  are asked about through the set. Patterns that are too big for both are
+  searched for one by one as before.
+- On a file of 30 MB with lines of 70 bytes, in seconds, by the number of
+  patterns. All but the last are on no line, and the last is on four lines
+  in ten:
+
+  | Search | 1 | 2 | 4 | 8 | 16 | 256 | 16 before |
+  |---|---|---|---|---|---|---|---|
+  | `-c`, plain words | 0.043 | 0.045 | 0.049 | 0.048 | 0.056 | 0.060 | 0.228 |
+  | `-c`, regexes | 0.055 | 0.062 | 0.059 | 0.062 | 0.062 | 0.069 | 0.323 |
+  | `-c -i`, plain words | 0.051 | 0.076 | 0.085 | 0.065 | 0.077 | 0.112 | 0.398 |
+  | `-c -v`, no pattern on a line | 0.036 | 0.043 | 0.047 | 0.047 | 0.044 | 0.056 | 0.211 |
+  | The lines printed | 0.084 | 0.083 | 0.079 | 0.080 | 0.089 | 0.100 | 0.244 |
+  | `-o` | 0.089 | 0.107 | 0.123 | 0.149 | 0.160 | 0.244 | 0.345 |
+  | `--color=always` | 0.117 | 0.154 | 0.160 | 0.209 | 0.212 | 0.301 | 0.438 |
+
+- A search where no pattern, or only a rare one, is on a line is as fast as
+  it was for any number of patterns: 0.012 to 0.020 s.
+- `DESIGN.md` has the rules and the reasons under "Several patterns".
+- Unit tests in `matcher.rs`: which lists of patterns are joined and which
+  have a set, and for 21 lists that every way gives the same lines and the
+  same parts as the patterns one by one. An end-to-end test in `flags.rs`
+  with ten patterns and each of the other flags.
+- `FEATURES.md` has the item ticked, and new ones for what is left.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`.
+
+- The parts of a line still cost more with more patterns, up to eight:
+  `-o` takes 1.2 times as long with two patterns as with one, and 1.8
+  times with 16. A pattern that is on the line is searched for on its own.
+- With `-i`, two patterns take 1.5 times as long as one where many lines
+  match. More patterns take no longer than two.
+- One pattern with `^` and text that is on many lines, such as
+  `^[a-z]+ the`, takes six times as long in blocks as line by line: 0.31 s
+  against 0.05 s. This was so before, and showed up in these timings.
+
+### Speed: `-j` sets the number of threads (2026-12-06)
+
+An item of stage 6 of `FEATURES.md`. The number of threads of a folder
+search followed the cores, and `taskset` was the only way to change it.
+
+#### Changed
+
+- `-j NUM` (`--threads NUM`) sets how many threads a search with `-r` has
+  in all, with the first one counted. `-j 1` searches the files in turn on
+  one thread and starts no other. Without the flag the number is that of
+  the cores, as before.
+- A NUM of 0 leaves the number to the machine, and the last `-j` counts,
+  so `-j 0` takes back one given earlier. A NUM above 256 stands for 256.
+  A NUM that is not a whole number of 0 or more is wrong usage.
+- The output, the messages on stderr and the exit code are the same for
+  every NUM. Without `-r`, and for files that are named, the flag changes
+  nothing.
+- On four cores, for the tree of 6,000 files given five times over, in
+  seconds. `-j 4` is the default there, and `-j 1` takes what
+  `taskset -c 0` took:
+
+  | Search | `-j 1` | `-j 2` | `-j 3` | `-j 4` | `-j 8` |
+  |---|---|---|---|---|---|
+  | No line matches | 0.179 | 0.145 | 0.077 | 0.060 | 0.093 |
+  | 375 lines match | 0.177 | 0.168 | 0.077 | 0.069 | 0.096 |
+  | 46,665 lines match | 0.212 | 0.205 | 0.107 | 0.102 | 0.099 |
+  | 607,380 lines match | 0.459 | 0.397 | 0.242 | 0.209 | 0.212 |
+
+- `DESIGN.md` has the rules under "Searching on several threads", in "The
+  number of threads".
+- Unit tests in `cli.rs`. End-to-end tests in `walk.rs`: the output on a
+  tree of 400 files for eight numbers of threads, and on Linux the number
+  of threads the run has, counted in `/proc`.
+- `FEATURES.md` has the item ticked.
+
+#### Found and left open
+
+A new item in stage 6 of `FEATURES.md`.
+
+- `-j 2` gains little over `-j 1`: 0.8 to 1.0 times the time. The first
+  thread mostly waits while the one other thread searches.
+
+### Speed: a folder is searched on several threads (2026-12-06)
+
+An item of stage 6 of `FEATURES.md`. `-r` was timed against `grep -r`
+first, on a tree of 6,000 text files: minigrep took 1.1 to 1.2 times as
+long when no line or few lines matched and the same time otherwise, on one
+thread like grep.
+
+#### Changed
+
+- With `-r`, the files found under a folder are searched on several
+  threads: one for each core but one, next to the thread that walks the
+  folders and writes the output. The output is what it was, byte for byte
+  and in file-name order, and so are the messages on stderr, their place
+  among the lines, and the exit code. On four cores, for that tree given
+  five times over, in seconds:
+
+  | Search | One thread | Threads | grep -r |
+  |---|---|---|---|
+  | No line matches | 0.190 | 0.078 | 0.146 |
+  | 375 lines match | 0.178 | 0.076 | 0.139 |
+  | 46,665 lines match | 0.222 | 0.110 | 0.227 |
+  | 607,380 lines match | 0.441 | 0.216 | 0.426 |
+
+- The output of a file is held in memory until the files before it have
+  been written, up to 1 MiB of it. A file that prints more is searched
+  again in its turn and written as it is found, as before.
+- A file that is named on the command line, and standard input, are
+  searched as before, also with `-r`. Without `-r` nothing changes.
+- With one core, or when the system lets no thread be started, the files
+  are searched in turn as before.
+- With `-q`, files after the first selected line can have been read by
+  another thread. Nothing is printed or reported of them.
+- The new `threads.rs` hands items to threads and gives back what came of
+  them in order. `printer.rs` can print the lines of a file into memory and
+  write them out later. `main.rs` puts the two together.
+- `DESIGN.md` has a section "Searching on several threads", seven modules
+  in "Layout", and the walk in place of the search under "Not decided yet".
+- Unit tests in the new `threads.rs` and in `printer.rs`. End-to-end tests
+  in `walk.rs` on a tree of 400 files, and one for a closed pipe in
+  `basic.rs`.
+- `FEATURES.md` has the item ticked, and new ones for what is left.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`.
+
+- The walk of the folders is on one thread and is now most of the time: a
+  third of a search on one thread. On four cores a folder search is 2.4
+  times as fast, not 4.
+- There is no flag for the number of threads.
+- Files that are named are not searched on several threads.
+
+### Speed: lines that do not match are passed over in blocks (2026-12-06)
+
+The start of stage 6 of `FEATURES.md`. A plain search of one large file was
+timed against grep 3.11 first. minigrep took 2.5 to 4 times as long when no
+line or few lines matched, and 19 times as long when the lines were short.
+The cost was per line, about 55 ns for each line read.
+
+#### Changed
+
+- Where few lines match, the lines that do not are passed over a block at
+  a time, without being read one by one. The output and the exit code are
+  what they were. On a file of 30 MB, in seconds:
+
+  | Search | Lines | Before | After | grep |
+  |---|---|---|---|---|
+  | No line matches | about 8 bytes | 0.219 | 0.012 | 0.013 |
+  | About 100 lines match | about 8 bytes | 0.214 | 0.011 | 0.012 |
+  | 0.3% of the lines match | about 8 bytes | 0.212 | 0.019 | 0.033 |
+  | 7% of the lines match | about 8 bytes | 0.254 | 0.088 | 0.082 |
+  | No line matches | about 70 bytes | 0.047 | 0.012 | 0.013 |
+  | About 100 lines match | about 70 bytes | 0.046 | 0.014 | 0.012 |
+  | 2% of the lines match | about 70 bytes | 0.051 | 0.020 | 0.034 |
+
+- It holds for `-n`, `-c`, `-l`, `-q`, `-o`, `-i`, `-F`, `-A`, `-B`, `-C`,
+  `-m` and several patterns, for files and for standard input.
+- Where many lines match, and with `-v`, every line is read as before and
+  the time is what it was, within what two runs differ by.
+- Some patterns are still searched for line by line: one with `\A` or
+  `\z`, one with `^` or `$` that sets the flag `m` or `R` itself, and one
+  with `^` or `$` and no text to look for, such as `^$` and `^[0-9]+`. The
+  last is left out because a block took longer for it than its lines.
+- `matcher.rs` builds one more regex, of all the patterns joined, and says
+  how many lines at the start of a block do not match. `search.rs` passes
+  over those lines, counts them for the line numbers, looks through them
+  for a NUL, and keeps the lines that `-B` may have to print. It tries
+  blocks less and less often where they pass over too little.
+- `DESIGN.md` has a section "Passing over lines in blocks" with how it is
+  done, what was measured and what was turned down.
+- Unit tests in `matcher.rs` and `search.rs`, among them one table of
+  patterns where no line that matches may be passed over and one that runs
+  each search with blocks and without. An end-to-end test in `basic.rs`
+  searches a file of 200,000 lines.
+- `FEATURES.md` has the items of stage 6 that are done ticked, and new
+  ones for what is left.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`.
+
+- A pattern with `^` or `$` and no text to look for gains nothing. On short
+  lines `^$` takes twice the time grep takes.
+- A regex with `\b` gains less in text that is not ASCII: a block ends
+  before the first line with a byte outside ASCII.
+- Reading a line costs what it did. When every line matches, short lines
+  take 1.3 times the time grep takes, and `-v` 1.6 times.
+- The timing was run by hand on one file. The repeatable run on a folder
+  tree is still open.
+
 ### A round of bugs, checked against grep (2026-12-06)
 
 No new features. Each report was first run in minigrep and in grep 3.11

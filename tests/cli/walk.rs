@@ -607,6 +607,314 @@ fn r_visits_files_in_file_name_order_within_each_folder() {
     }
 }
 
+/// Writes a tree of 400 files into `dir`: `tree/NN/MM.txt`, twenty to a
+/// folder. Each holds its own number on a line of fish between two lines of
+/// birds. That is many times what goes to one thread at a time.
+fn write_large_tree(dir: &Path) {
+    for number in (0..400).rev() {
+        let folder = dir.join(format!("tree/{:02}", number / 20));
+        fs::create_dir_all(&folder).unwrap();
+        let content = format!("a bird\nfish {number}\na bird\n");
+        fs::write(folder.join(format!("{:02}.txt", number % 20)), content).unwrap();
+    }
+}
+
+/// The path of a file of that tree.
+fn in_large_tree(number: usize) -> String {
+    format!("tree/{:02}/{:02}.txt", number / 20, number % 20)
+}
+
+// The files are searched on several threads, and the output is as if they
+// had been searched one after another.
+#[test]
+fn r_prints_the_files_of_a_large_tree_in_file_name_order() {
+    let dir = dir();
+    write_large_tree(dir.path());
+    let lines = |line: &dyn Fn(usize) -> String| (0..400).map(line).collect::<String>();
+    let cases: [(&[&str], String); 5] = [
+        (&[], lines(&|n| format!("{}:fish {n}\n", in_large_tree(n)))),
+        (&["-n"], lines(&|n| format!("{}:2:fish {n}\n", in_large_tree(n)))),
+        (&["-c"], lines(&|n| format!("{}:1\n", in_large_tree(n)))),
+        (&["-l"], lines(&|n| format!("{}\n", in_large_tree(n)))),
+        (&["-o"], lines(&|n| format!("{}:fish\n", in_large_tree(n)))),
+    ];
+    for (flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["-r", "fish", "tree"])
+            .assert()
+            .code(0)
+            .stdout(expected)
+            .stderr("");
+    }
+    minigrep(&dir).args(["-r", "cats", "tree"]).assert().code(1).stdout("");
+    minigrep(&dir).args(["-rq", "fish 399", "tree"]).assert().code(0).stdout("");
+    // One line from the end of the tree and one from the start.
+    minigrep(&dir)
+        .args(["-r", "-e", "fish 399", "-e", "fish 0", "tree"])
+        .assert()
+        .code(0)
+        .stdout("tree/00/00.txt:fish 0\ntree/19/19.txt:fish 399\n");
+}
+
+// The `--` between groups goes between the lines of two files, whichever
+// thread searched them.
+#[test]
+fn r_separates_the_groups_of_a_large_tree() {
+    let dir = dir();
+    write_large_tree(dir.path());
+    let group = |n: usize| {
+        let path = in_large_tree(n);
+        format!("{path}-1-a bird\n{path}:2:fish {n}\n{path}-3-a bird\n")
+    };
+    let groups: Vec<String> = (0..400).filter(|n| n % 10 == 7).map(group).collect();
+    minigrep(&dir)
+        .args(["-rn", "-C", "1", "fish [0-9]*7$", "tree"])
+        .assert()
+        .code(0)
+        .stdout(groups.join("--\n"));
+}
+
+// A file among them that prints more than is held in memory for a file
+// while it waits for its turn, which is 1 MiB.
+#[test]
+fn r_prints_a_file_with_a_great_deal_of_output_in_its_place() {
+    let dir = dir();
+    write_large_tree(dir.path());
+    let deal: String = (0..150_000).map(|n| format!("a great deal of fish {n}\n")).collect();
+    assert!(deal.len() > 3 << 20);
+    fs::write(dir.path().join(in_large_tree(207)), &deal).unwrap();
+    let mut expected = String::new();
+    for number in 0..400 {
+        let path = in_large_tree(number);
+        match number {
+            207 => deal.lines().for_each(|line| expected += &format!("{path}:{line}\n")),
+            _ => expected += &format!("{path}:fish {number}\n"),
+        }
+    }
+    let output = minigrep(&dir).args(["-r", "fish", "tree"]).output().unwrap();
+    assert!(output.status.success());
+    // Compared by hand: a failure would print both, megabytes of them.
+    assert!(output.stdout == expected.as_bytes());
+    assert!(output.stderr.is_empty());
+}
+
+// What is said about a file on stderr comes where the file has its place,
+// after the lines of the files before it.
+#[test]
+#[cfg(unix)]
+fn r_reports_each_file_of_a_large_tree_in_its_place() {
+    use crate::util::minigrep_std;
+
+    let dir = dir();
+    write_large_tree(dir.path());
+    fs::write(dir.path().join(in_large_tree(150)), b"fish \0\n").unwrap();
+    let file = Locked::new(dir.path().join(in_large_tree(250)));
+    // The folder of the files 360 to 379.
+    let folder = Locked::new(dir.path().join("tree/18"));
+    if !file.keeps_readers_out() || !folder.keeps_readers_out() {
+        return;
+    }
+    let mut expected = String::new();
+    for number in (0..400).filter(|number| number / 20 != 18) {
+        let path = in_large_tree(number);
+        expected += &match number {
+            150 => format!("minigrep: {path}: binary file matches\n"),
+            250 => format!("minigrep: {path}: Permission denied\n"),
+            _ => format!("{path}:fish {number}\n"),
+        };
+        if number == 359 {
+            expected += "minigrep: tree/18: Permission denied\n";
+        }
+    }
+    let log = dir.path().join("log");
+    let both = fs::File::create(&log).unwrap();
+    let status = minigrep_std(&dir)
+        .args(["-r", "--binary", "fish", "tree"])
+        .stdout(both.try_clone().unwrap())
+        .stderr(both)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+}
+
+// Files and standard input that are named are searched where they are
+// named, between the files of the folders around them.
+#[test]
+fn r_searches_what_is_named_between_two_large_trees_in_its_place() {
+    let dir = dir();
+    write_large_tree(dir.path());
+    fs::write(dir.path().join("named.txt"), "fish named\n").unwrap();
+    let tree = |folder: &str| -> String {
+        let files = (0..400).filter(|number| in_large_tree(*number).starts_with(folder));
+        files.map(|n| format!("{}:fish {n}\n", in_large_tree(n))).collect()
+    };
+    let expected = [
+        tree("tree/03"),
+        "named.txt:fish named\n".to_string(),
+        "(standard input):fish typed\n".to_string(),
+        tree("tree"),
+    ];
+    minigrep(&dir)
+        .args(["-r", "fish", "tree/03", "named.txt", "-", "tree"])
+        .write_stdin("fish typed\n")
+        .assert()
+        .code(0)
+        .stdout(expected.concat());
+}
+
+// The output does not go with the number of threads.
+#[test]
+fn j_leaves_the_output_of_a_large_tree_as_it_is() {
+    let dir = dir();
+    write_large_tree(dir.path());
+    fs::write(dir.path().join("named.txt"), "fish named\n").unwrap();
+    let group = |n: usize| {
+        let path = in_large_tree(n);
+        format!("{path}-1-a bird\n{path}:2:fish {n}\n{path}-3-a bird\n")
+    };
+    let mut groups: Vec<String> = (0..400).filter(|n| n % 10 == 7).map(group).collect();
+    groups.insert(0, "named.txt:1:fish named\n".to_string());
+    let counts: String = (0..400).map(|n| format!("{}:1\n", in_large_tree(n))).collect();
+    let threads: [&[&str]; 8] = [
+        &[],
+        &["-j1"],
+        &["-j", "2"],
+        &["-j3"],
+        &["--threads=4"],
+        &["--threads", "37"],
+        &["-j0"],
+        &["-j100000"],
+    ];
+    for threads in threads {
+        minigrep(&dir)
+            .args(threads)
+            .args(["-rn", "-C", "1", "-e", "fish [0-9]*7$", "-e", "named", "named.txt", "tree"])
+            .assert()
+            .code(0)
+            .stdout(groups.join("--\n"))
+            .stderr("");
+        minigrep(&dir)
+            .args(threads)
+            .args(["-rc", "fish", "tree"])
+            .assert()
+            .code(0)
+            .stdout(counts.clone())
+            .stderr("");
+        minigrep(&dir)
+            .args(threads)
+            .args(["-r", "cats", "tree"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("");
+    }
+}
+
+// The threads are counted while the run waits to open its last input, a
+// pipe that nothing writes to yet. Every file of the tree has been searched
+// by then, and the threads that searched them are there until the run ends.
+#[test]
+#[cfg(target_os = "linux")]
+fn j_sets_how_many_threads_there_are() {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::util::minigrep_std;
+
+    let dir = dir();
+    write_large_tree(dir.path());
+    let pipe = dir.path().join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    if !made.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let cases: [(&[&str], usize); 10] = [
+        (&["-j1"], 1),
+        (&["-j", "1"], 1),
+        (&["--threads=1"], 1),
+        (&["-j4", "-j1"], 1),
+        (&["-j2"], 2),
+        (&["-j3"], 3),
+        (&["-j1", "--threads", "9"], 9),
+        (&[], cores),
+        (&["-j0"], cores),
+        (&["-j1", "-j0"], cores),
+    ];
+    for (flags, expected) in cases {
+        let mut child = minigrep_std(&dir)
+            .args(flags)
+            .args(["-rl", "fish 39[0-9]", "tree", "pipe"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Opening a pipe to write waits until it is open to read. It is
+        // done on another thread, so that a run that never opens the pipe
+        // fails the test and does not hang it.
+        let (opened, open) = mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || opened.send(fs::OpenOptions::new().write(true).open(path)));
+        let Ok(writer) = open.recv_timeout(Duration::from_secs(60)) else {
+            child.kill().unwrap();
+            // Lets the thread that waits go.
+            drop(fs::File::open(&pipe));
+            panic!("{flags:?}: the run did not come to its last input");
+        };
+        let threads = fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().count();
+        drop(writer);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(threads, expected, "{flags:?}");
+        assert_eq!(output.status.code(), Some(0), "{flags:?}");
+        let found: String = (390..400).map(|n| format!("{}\n", in_large_tree(n))).collect();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), found, "{flags:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{flags:?}");
+    }
+}
+
+#[test]
+fn j_without_r_changes_nothing() {
+    let dir = dir();
+    write_tree(dir.path(), &[("a.txt", "one fish\n"), ("b.txt", "red fish\n")]);
+    for threads in ["-j1", "-j3", "-j0"] {
+        minigrep(&dir)
+            .args([threads, "fish", "a.txt", "b.txt"])
+            .assert()
+            .code(0)
+            .stdout("a.txt:one fish\nb.txt:red fish\n")
+            .stderr("");
+    }
+}
+
+#[test]
+fn j_that_is_not_a_number_of_threads_is_wrong_usage() {
+    let dir = dir();
+    write_tree(dir.path(), &[("tree/a.txt", "one fish\n")]);
+    for value in ["x", "1x", "", "1.5", "-1"] {
+        minigrep(&dir)
+            .args(["-r", "-j", value, "fish", "tree"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!(
+                "minigrep: invalid value '{value}' for '--threads <NUM>': \
+                 not a number of threads; try 'minigrep --help'\n"
+            ));
+    }
+    minigrep(&dir)
+        .args(["-r", "fish", "tree", "-j"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            "minigrep: a value is required for '--threads <NUM>' but none was supplied; \
+             try 'minigrep --help'\n",
+        );
+}
+
 #[test]
 fn r_with_one_file_prints_no_file_name() {
     let dir = dir();

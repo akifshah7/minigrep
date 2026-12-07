@@ -90,6 +90,9 @@ pub enum Found {
 /// The printer is handed the parts of it that match as well, if it has a
 /// use for them.
 ///
+/// Where the matcher can tell that the lines ahead do not match, they are
+/// passed over without being read one by one. What is printed is the same.
+///
 /// Once `max_count` lines have been selected, no line is looked at again to
 /// see whether it is selected. The lines after the last selected line are
 /// context lines whatever is on them, and the input is read no further than
@@ -137,8 +140,57 @@ pub fn search<R: BufRead, W: WriteColor>(
         invert: options.invert,
         parts: Vec::new(),
     };
+    // Lines that do not match are passed over in blocks, without being read
+    // one by one. With `invert` they are the selected lines, and each is
+    // read.
+    let passes_over_blocks = matcher.searches_blocks() && !options.invert;
+    let mut pace = Pace::new();
     let mut at_max_count = options.max_count == 0;
     while !at_max_count {
+        // The lines after a selected line are printed, so they are read too.
+        if passes_over_blocks && after == 0 && pace.wait == 0 {
+            let buffer = match input.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(Error::Read(err)),
+            };
+            // Asking again at the end of the input would ask a terminal for
+            // more.
+            if buffer.is_empty() {
+                break;
+            }
+            let block = whole_lines(buffer);
+            // A block that would take longer to search than to read is
+            // left as it is, and its lines are read.
+            if matcher.is_slow_in(block) {
+                pace.rest();
+            } else {
+                let clear = matcher.lines_without_match(block);
+                // The line after the clear ones may be selected, and the lines
+                // before it are then printed with it. So the last of the clear
+                // lines are not passed over: they are read, which holds them.
+                let (passed, kept) = last_lines(&block[..clear], context.before);
+                let lines_passed = count_newlines(&block[..passed]);
+                pace.set(clear < block.len(), lines_passed, kept);
+                if passed > 0 {
+                    number += lines_passed;
+                    if prints_lines && !binary && has_nul(&block[..passed]) {
+                        if skips_binary {
+                            break;
+                        }
+                        binary = true;
+                    }
+                    // The lines held are no longer the ones just before the
+                    // line read next.
+                    spare.extend(before.drain(..));
+                }
+                input.consume(passed);
+                if pace.wait == 0 {
+                    continue;
+                }
+            }
+        }
+        pace.wait = pace.wait.saturating_sub(1);
         line.clear();
         if input.read_until(b'\n', &mut line).map_err(Error::Read)? == 0 {
             break;
@@ -257,8 +309,107 @@ impl<W: WriteColor> Lines<'_, W> {
     }
 }
 
+/// When the lines ahead are next looked through as one block. A block tells
+/// which lines cannot match without their being read one by one, which pays
+/// where few lines match. It costs a search of the block each time, so where
+/// too little comes of it the search waits longer and longer before the next
+/// one. That keeps the cost in step with the gain, whatever the pattern and
+/// the input.
+struct Pace {
+    /// How many lines are read one by one before the next block.
+    wait: usize,
+    /// How many lines more than it must the search waits after the next
+    /// block that gains too little. It doubles with each such block and
+    /// halves with each block that is worth it.
+    penalty: usize,
+    /// How many lines are read one by one after the next block that is not
+    /// searched. It doubles with each such block and starts again with a
+    /// block that is searched.
+    rest: usize,
+}
+
+impl Pace {
+    /// The fewest lines that a block has to pass over to be worth its
+    /// search. Passing over fewer costs about what reading them does.
+    const WORTH: u64 = 4;
+
+    /// How many lines are read one by one after a block that was not
+    /// searched, when the block before it was.
+    const REST: usize = 16;
+
+    fn new() -> Self {
+        Pace {
+            wait: 0,
+            penalty: 0,
+            rest: Self::REST,
+        }
+    }
+
+    /// Takes in a block that was not searched, because that would have
+    /// taken longer than reading its lines. They are read, enough of them
+    /// to make up for having looked at the block, and twice as many after
+    /// each such block in a row.
+    fn rest(&mut self) {
+        self.wait = self.rest;
+        self.rest = self.rest.saturating_mul(2);
+    }
+
+    /// Takes in what came of a block: whether it holds a line that may
+    /// match, how many lines before that one were passed over and how many
+    /// more were `kept` to be read.
+    fn set(&mut self, may_match: bool, lines_passed: u64, kept: usize) {
+        self.rest = Self::REST;
+        // The lines kept are read, and so is the line that may match.
+        self.wait = kept.saturating_add(usize::from(may_match));
+        if lines_passed < Self::WORTH {
+            // As where line after line matches. Each such block in a row
+            // doubles the wait for the next.
+            self.wait = self.wait.saturating_add(self.penalty);
+            self.penalty = self.penalty.saturating_mul(2).saturating_add(1);
+        } else {
+            // One block that is worth it can be luck, where most are not.
+            self.penalty /= 2;
+        }
+        // A block that passed over nothing leaves the search where it was,
+        // as one does that holds no whole line. Reading a line moves it on.
+        if lines_passed == 0 {
+            self.wait = self.wait.max(1);
+        }
+    }
+}
+
+/// The whole lines at the start of `buffer`: all of it up to its last `\n`.
+fn whole_lines(buffer: &[u8]) -> &[u8] {
+    let last = buffer.iter().rposition(|&byte| byte == b'\n');
+    &buffer[..last.map_or(0, |last| last + 1)]
+}
+
+/// Where the last `count` lines of `lines` start, and how many they are:
+/// fewer than `count` if `lines` holds fewer. `lines` is whole lines.
+fn last_lines(lines: &[u8], count: usize) -> (usize, usize) {
+    let mut start = lines.len();
+    let mut found = 0;
+    while found < count && start > 0 {
+        let newline = lines[..start - 1].iter().rposition(|&byte| byte == b'\n');
+        start = newline.map_or(0, |newline| newline + 1);
+        found += 1;
+    }
+    (start, found)
+}
+
+/// The number of `\n` in `bytes`.
+fn count_newlines(bytes: &[u8]) -> u64 {
+    // The count of a piece this short fits in a byte, and that lets the
+    // compiler count many bytes in one step.
+    let count = |piece: &[u8]| -> u8 { piece.iter().map(|&byte| u8::from(byte == b'\n')).sum() };
+    bytes.chunks(128).map(|piece| u64::from(count(piece))).sum()
+}
+
 fn has_nul(bytes: &[u8]) -> bool {
-    bytes.contains(&0)
+    // The least byte of a piece is worked out many bytes in one step, which
+    // a search that stops at the first NUL is not.
+    let least = |piece: &[u8]| piece.iter().fold(u8::MAX, |least, &byte| least.min(byte));
+    bytes.chunks(256).any(|piece| least(piece) == 0)
 }
 
 /// The line without its `\n`, so that `$` matches before it. As in grep, a
@@ -1513,6 +1664,364 @@ mod tests {
             let mut printer = Printer::new(NoColor::new(Failing), options());
             let result = search(&b"a\nb\n"[..], &matcher, search_options, &mut printer);
             assert!(matches!(result, Ok(Found::Selected)));
+        }
+    }
+
+    /// Text of short lines out of a few characters, so that short patterns
+    /// match some lines and not others. The same `seed` gives the same text.
+    fn sample(seed: u64, lines: usize, characters: &[&[u8]]) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let mut text = Vec::new();
+        for _ in 0..lines {
+            for _ in 0..next(6) {
+                text.extend_from_slice(characters[next(characters.len())]);
+            }
+            text.push(b'\n');
+        }
+        text
+    }
+
+    /// Searches input that is read in chunks of `chunk` bytes. Gives what
+    /// the search came to and what was printed, with line numbers and the
+    /// `--` between groups.
+    fn searched(
+        matcher: &Matcher,
+        options: &Options,
+        chunk: usize,
+        input: &[u8],
+    ) -> (Found, Vec<u8>) {
+        let printer_options = printer::Options {
+            file_name: false,
+            line_number: true,
+            group_separator: true,
+            only_matching: false,
+        };
+        let mut out = NoColor::new(Vec::new());
+        let mut printer = Printer::new(&mut out, printer_options);
+        printer.begin_file(Path::new("input.txt"));
+        let input = io::BufReader::with_capacity(chunk, input);
+        let found = search(input, matcher, options, &mut printer).unwrap();
+        (found, out.into_inner())
+    }
+
+    /// The same search, stopped after `max` selected lines.
+    fn limit(max: u64, options: &Options) -> Options {
+        Options {
+            binary: options.binary,
+            ..max_count(max, skipping_binary(options))
+        }
+    }
+
+    #[test]
+    fn passing_over_lines_in_blocks_changes_nothing_that_a_search_comes_to() {
+        let patterns = [
+            "ab",
+            "b",
+            "zzz",
+            "",
+            "^ab ",
+            " ab$",
+            r"a\s+b",
+            "(?s)a.*b",
+            "[^a]+b",
+            r"\bab\b",
+            "ab \n^ba ",
+            "^a b\nb a$\nzzz",
+            // With text that is frequent in these lines, so that some
+            // blocks are searched and some are not.
+            "^[ab]+ ab",
+            "[ab]+ ba$",
+            "^a b$",
+            "^ab [ab]+",
+            "^[ab]+ ab\nzzz",
+        ];
+        let mut all = Vec::new();
+        for (before, after) in [(0, 0), (2, 0), (0, 2), (1, 3)] {
+            all.push(lines(before, after));
+        }
+        all.extend([COUNT, FILE_NAME, QUIET, INVERT, with_context(Output::Lines, true, 1, 1)]);
+        // Each of them again with a limit on the selected lines, and each of
+        // all those again for a file found under a folder.
+        let limited: Vec<Options> = all.iter().map(|options| limit(2, options)).collect();
+        all.extend(limited);
+        let under_a_folder: Vec<Options> = all.iter().map(skipping_binary).collect();
+        all.extend(under_a_folder);
+
+        let text = sample(1, 150, &[b"a", b"b", b" "]);
+        let mixed: &[&[u8]] = &[b"a", b"b", b" ", b"\r", "\u{e9}".as_bytes()];
+        let mut without_last_newline = sample(2, 150, mixed);
+        without_last_newline.extend_from_slice(b"ab");
+        let mut turns_binary = sample(3, 150, &[b"a", b"b", b" "]);
+        turns_binary[300] = 0;
+        let inputs = [&text, &without_last_newline, &turns_binary];
+
+        for pattern in patterns {
+            let in_blocks = matching(pattern);
+            assert!(in_blocks.searches_blocks(), "pattern {pattern:?}");
+            let line_by_line = matching(pattern).line_by_line();
+            for (number, options) in all.iter().enumerate() {
+                for input in inputs {
+                    for chunk in [3, 64, 4096] {
+                        assert_eq!(
+                            searched(&in_blocks, options, chunk, input),
+                            searched(&line_by_line, options, chunk, input),
+                            "pattern {pattern:?}, options {number}, chunk {chunk}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A thousand lines, with `fish` on lines 400 and 900.
+    fn thousand() -> Vec<u8> {
+        let mut input = Vec::new();
+        for number in 1..=1000 {
+            match number {
+                400 | 900 => input.extend_from_slice(b"fish\n"),
+                _ => input.extend_from_slice(format!("line {number}\n").as_bytes()),
+            }
+        }
+        input
+    }
+
+    #[test]
+    fn lines_that_are_passed_over_are_counted_in_the_line_numbers() {
+        let matcher = matching("fish");
+        for chunk in [16, 100, 8192, 100_000] {
+            let (found, out) = searched(&matcher, &LINES, chunk, &thousand());
+            assert_eq!(found, Found::Selected);
+            assert_eq!(out, b"400:fish\n--\n900:fish\n", "chunk {chunk}");
+            let (_, out) = searched(&matcher, &COUNT, chunk, &thousand());
+            assert_eq!(out, b"2\n", "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn lines_before_a_selected_line_are_printed_after_others_were_passed_over() {
+        let matcher = matching("fish");
+        for chunk in [16, 100, 8192, 100_000] {
+            let (_, out) = searched(&matcher, &lines(2, 1), chunk, &thousand());
+            let expected = "398-line 398\n399-line 399\n400:fish\n401-line 401\n--\n\
+                            898-line 898\n899-line 899\n900:fish\n901-line 901\n";
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn nul_in_a_line_that_is_passed_over_makes_the_input_binary_from_there() {
+        let matcher = matching("fish");
+        // The first chunk has no NUL in it.
+        let mut input = thousand();
+        let line_500 = input.windows(8).position(|bytes| bytes == b"line 500").unwrap();
+        input[line_500] = 0;
+        let (found, out) = searched(&matcher, &LINES, 100, &input);
+        assert_eq!(found, Found::InBinary);
+        assert_eq!(out, b"400:fish\n");
+        // Passed over, the search ends at that line.
+        let (found, out) = searched(&matcher, &skipping_binary(&LINES), 100, &input);
+        assert_eq!(found, Found::Selected);
+        assert_eq!(out, b"400:fish\n");
+        // A count is of the lines of a binary input as of any other.
+        let (found, out) = searched(&matcher, &COUNT, 100, &input);
+        assert_eq!(found, Found::Selected);
+        assert_eq!(out, b"2\n");
+    }
+
+    #[test]
+    fn input_that_has_ended_is_not_read_again_after_its_lines_were_passed_over() {
+        /// Input that gives two lines, then ends, then fails.
+        struct EndsOnce(u8);
+        impl io::Read for EndsOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        buf[..4].copy_from_slice(b"a\nb\n");
+                        Ok(4)
+                    }
+                    2 => Ok(0),
+                    _ => Err(io::Error::other("read after the end")),
+                }
+            }
+        }
+
+        let matcher = matching("fish");
+        for options in [&LINES, &COUNT, &FILE_NAME, &QUIET, &lines(2, 2)] {
+            let mut printer = Printer::new(NoColor::new(Vec::new()), printer::Options {
+                file_name: false,
+                line_number: false,
+                group_separator: true,
+                only_matching: false,
+            });
+            let input = io::BufReader::new(EndsOnce(0));
+            let result = search(input, &matcher, options, &mut printer);
+            assert_eq!(result.unwrap(), Found::Nothing);
+        }
+    }
+
+    #[test]
+    fn read_that_was_interrupted_is_tried_again() {
+        /// Input that is interrupted before each of its two lines.
+        struct Interrupted(u8);
+        impl io::Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => Err(io::ErrorKind::Interrupted.into()),
+                    2 | 4 => {
+                        buf[..5].copy_from_slice(b"fish\n");
+                        Ok(5)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        for pattern in ["fish", "x"] {
+            let mut out = NoColor::new(Vec::new());
+            let mut printer = Printer::new(&mut out, printer::Options {
+                file_name: false,
+                line_number: false,
+                group_separator: false,
+                only_matching: false,
+            });
+            let input = io::BufReader::new(Interrupted(0));
+            let result = search(input, &matching(pattern), &COUNT, &mut printer);
+            assert!(result.is_ok(), "pattern {pattern:?}");
+            let count: &[u8] = if pattern == "fish" { b"2\n" } else { b"0\n" };
+            assert_eq!(out.into_inner(), count);
+        }
+    }
+
+    #[test]
+    fn wait_for_the_next_block_doubles_while_blocks_pass_over_too_little() {
+        let mut pace = Pace::new();
+        // A line that may match and nothing passed over: that line is read,
+        // and each time more lines after it.
+        let waits: Vec<usize> = (0..6)
+            .map(|_| {
+                pace.set(true, 0, 0);
+                pace.wait
+            })
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32]);
+        // Too few lines passed over count the same.
+        pace.set(true, Pace::WORTH - 1, 0);
+        assert_eq!(pace.wait, 64);
+        // After a block that is worth it, the next comes right after the
+        // line that may match, or at once if there is no such line.
+        pace.set(true, Pace::WORTH, 0);
+        assert_eq!(pace.wait, 1);
+        pace.set(false, 1000, 0);
+        assert_eq!(pace.wait, 0);
+        // Each such block halves what the next one costs that is not.
+        pace.set(true, 0, 0);
+        assert_eq!(pace.wait, 32);
+        for _ in 0..6 {
+            pace.set(false, 1000, 0);
+        }
+        pace.set(true, 0, 0);
+        assert_eq!(pace.wait, 1);
+    }
+
+    #[test]
+    fn wait_doubles_while_blocks_are_not_searched() {
+        let mut pace = Pace::new();
+        let waits: Vec<usize> = (0..5)
+            .map(|_| {
+                pace.rest();
+                pace.wait
+            })
+            .collect();
+        assert_eq!(waits, [16, 32, 64, 128, 256]);
+        // It starts again after a block that is searched, whatever comes
+        // of that block.
+        pace.set(true, Pace::WORTH, 0);
+        assert_eq!(pace.wait, 1);
+        pace.rest();
+        assert_eq!(pace.wait, 16);
+        pace.rest();
+        assert_eq!(pace.wait, 32);
+        pace.set(false, 0, 0);
+        pace.rest();
+        assert_eq!(pace.wait, 16);
+        // A block that is not searched leaves the wait alone that follows
+        // a block that passes over too little.
+        let mut pace = Pace::new();
+        for _ in 0..10 {
+            pace.rest();
+        }
+        pace.set(true, 0, 0);
+        assert_eq!(pace.wait, 1);
+    }
+
+    #[test]
+    fn lines_kept_for_the_context_are_read_before_the_next_block() {
+        let mut pace = Pace::new();
+        pace.set(true, 100, 3);
+        assert_eq!(pace.wait, 4);
+        pace.set(false, 100, 3);
+        assert_eq!(pace.wait, 3);
+    }
+
+    #[test]
+    fn block_that_passes_over_nothing_is_followed_by_a_line() {
+        // As when the buffer holds no whole line.
+        let mut pace = Pace::new();
+        pace.set(false, 0, 0);
+        assert_eq!(pace.wait, 1);
+    }
+
+    #[test]
+    fn whole_lines_end_at_the_last_newline() {
+        assert_eq!(whole_lines(b"a\nb\nc"), b"a\nb\n");
+        assert_eq!(whole_lines(b"a\nb\n"), b"a\nb\n");
+        assert_eq!(whole_lines(b"\n"), b"\n");
+        assert_eq!(whole_lines(b"abc"), b"");
+        assert_eq!(whole_lines(b""), b"");
+    }
+
+    #[test]
+    fn last_lines_are_found_from_the_end() {
+        // (lines, how many are asked for, where they start, how many)
+        let cases: &[(&[u8], usize, usize, usize)] = &[
+            (b"a\nbb\nccc\n", 0, 9, 0),
+            (b"a\nbb\nccc\n", 1, 5, 1),
+            (b"a\nbb\nccc\n", 2, 2, 2),
+            (b"a\nbb\nccc\n", 3, 0, 3),
+            (b"a\nbb\nccc\n", 4, 0, 3),
+            (b"a\nbb\nccc\n", usize::MAX, 0, 3),
+            (b"\n\n\n", 2, 1, 2),
+            (b"a\n", 1, 0, 1),
+            (b"", 2, 0, 0),
+        ];
+        for &(lines, count, start, found) in cases {
+            assert_eq!(last_lines(lines, count), (start, found), "{lines:?}, {count}");
+        }
+    }
+
+    #[test]
+    fn newlines_are_counted_and_a_nul_is_seen_in_text_of_any_length() {
+        for length in [0, 1, 127, 128, 129, 255, 256, 257, 1000, 10_000] {
+            let mut text = vec![b'a'; length];
+            assert_eq!(count_newlines(&text), 0, "length {length}");
+            assert!(!has_nul(&text), "length {length}");
+            for at in [0, length / 2, length.saturating_sub(1)] {
+                if at < length {
+                    text[at] = b'\n';
+                    assert_eq!(count_newlines(&text), 1, "length {length}, at {at}");
+                    text[at] = 0;
+                    assert!(has_nul(&text), "length {length}, at {at}");
+                    text[at] = b'a';
+                }
+            }
+            let newlines = vec![b'\n'; length];
+            assert_eq!(count_newlines(&newlines), length as u64, "length {length}");
         }
     }
 }
