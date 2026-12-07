@@ -87,7 +87,15 @@ grep has one.
       run at once with exit code 1, as in grep: no count is printed and no
       file is opened. Today every file is read, `-c` prints `0` for it, and
       a file that cannot be read is reported with exit code 2
-- [ ] `-w` matches whole words only
+- [x] `-w` matches whole words only, as in grep: a match counts where no
+      letter, digit or underscore comes right before it or right after it
+- [x] With `-w`, `-o` prints the whole words and colours mark them
+- [ ] With `-w`, a match that starts or ends with something that is not a
+      word character is found next to a byte that is not valid UTF-8, as
+      in grep. Today `-w @home` does not match the line `\xff@home`.
+      `-w home` does match `\xffhome`
+- [x] `-x` selects only the lines that the pattern matches from end to
+      end, as in grep. `-w` adds nothing to it
 - [x] `-F` treats the pattern as a fixed string, not a regex
 - [x] With `-F`, a pattern that is not valid UTF-8 is searched for as the
       bytes it is
@@ -119,7 +127,8 @@ grep has one.
 - [x] `--hidden` makes a folder search take hidden files and folders in
 - [x] A hidden file or folder named on the command line is searched without
       `--hidden`
-- [x] Every other file is searched, including git-ignored files
+- [x] Every other file is searched, apart from binary files and from
+      what git ignores (stage 7)
 - [x] `--include GLOB` searches only the files under a folder whose name
       matches, and `--exclude GLOB` leaves out the ones whose name does.
       Both can be given several times and together, and a file that both
@@ -129,7 +138,8 @@ grep has one.
       before any input is read. So are an empty glob and one with a `/`
 - [ ] `--exclude-dir GLOB` leaves out the folders whose name matches, as in
       grep. Today a glob is tried on files only, so a folder such as
-      `target` cannot be left out by name
+      `target` cannot be left out by name on the command line. A line in
+      a `.ignore` file leaves it out
 - [ ] `?` in a glob matches one character, as in grep. Today it matches one
       byte, so `caf?.txt` does not match `café.txt` and `caf??.txt` does
 - [ ] A glob can hold bytes that are not valid UTF-8. Today such a glob is
@@ -146,6 +156,11 @@ grep has one.
       in a row in the middle, as in `tree//sub`, are printed by both
 - [x] A file or folder that cannot be read is reported on stderr, the search
       continues, and the exit code is 2
+- [ ] With `-r` and no path, the message about a folder that cannot be read
+      names it as its files are named and as grep names it:
+      `minigrep: locked: Permission denied`. Today it has a `./` in front,
+      as in `minigrep: ./locked: Permission denied`, and so has the message
+      about a line of an ignore file
 - [x] Binary files are detected by a NUL byte: one in the first chunk read
       makes the whole file binary, and one in a later line makes it binary
       from that line on
@@ -294,7 +309,9 @@ measurement shows they help.
 - [ ] The walk of the folders takes less time, or is spread over threads.
       Today it is on one thread and takes a third of the time of a folder
       search on one thread, which is most of what is left on four cores.
-      `find` walks the same tree in half the time
+      `find` walks the same tree in half the time. These are the times
+      with `--no-ignore`. With ignore rules the walk takes more: see
+      stage 7
 - [x] `-j NUM` (`--threads`) sets the number of threads of a folder
       search, with the first one counted. `-j 1` searches the files in
       turn on one thread, and `-j 0` leaves the number to the machine
@@ -345,12 +362,46 @@ measurement shows they help.
       takes 2.5 s to find in a line that holds it, where grep takes
       0.6 s, and twice the length takes three to four times as long.
       Ordinary text of 60,000 characters as the pattern takes 0.09 s
+- [ ] A pattern that starts with `.*`, such as `.*end`, is found as fast
+      as in grep. Today it takes twice as long, with `-x` and without:
+      0.068 s against 0.034 s with `-c` on 30 MB. `end$` takes half the
+      time grep takes. Not looked into
+- [ ] Several patterns with `-x` take no longer than in grep. Today
+      three take 1.2 to 1.3 times as long: 0.032 s against 0.026 s on
+      30 MB. Without `-x` they take a third of the time grep takes
 
 ## 7. Ignore rules and extras
 
-- [ ] The folder walker moves from `walkdir` to `ignore`, with the folder
+- [x] The folder walker moves from `walkdir` to `ignore`, with the folder
       tests passing unchanged
-- [ ] An opt-in flag to respect `.gitignore`, `.ignore` and git's exclude files
+- [x] A folder search leaves out the files and folders that `.gitignore`
+      files, `.ignore` files and git's exclude files say to leave out. An
+      ignored folder is not read. The plan was a flag to ask for this
+- [x] `--no-ignore` makes a folder search take them in, and no ignore file
+      is read
+- [x] git's rules count where git goes by them: inside a git repository,
+      and not above the top of it
+- [x] A file or folder named on the command line is searched whatever the
+      rules say
+- [x] A hidden file stays left out without `--hidden`, also when a `!` line
+      of an ignore file names it
+- [x] A line of an ignore file that cannot be used gets a warning on
+      stderr with its file and line number. The search continues, and the
+      exit code is not changed by it
+- [ ] An ignore file that cannot be read is reported. Today it is taken as
+      empty without a word
+- [ ] A line of an ignore file that is not valid UTF-8 is used, or
+      reported. Today the file is read no further, without a word: the
+      lines before it count, and the lines from it on do not
+- [ ] The walk takes what it takes with `--no-ignore`, which is what it
+      took before there were rules. Today it takes 1.6 times as long, and
+      a folder search where the rules leave nothing out 1.6 times as long
+      on four cores and 1.3 times with `-j 1`
+- [ ] A check that a `.gitignore` outside any git repository is not gone
+      by. Today it is neither tested nor tried by hand: every folder that
+      can be written to here is inside the repository of minigrep
+- [ ] `walkdir` is taken out of `Cargo.toml`. Today it is still named
+      there, and nothing in `src/` uses it
 - [ ] File-type filters
 - [ ] Truncating very long lines in the output
 - [ ] Column number of the first match on a line

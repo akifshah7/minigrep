@@ -175,6 +175,13 @@ pub struct Args {
     #[arg(short = 'n', long)]
     pub line_number: bool,
 
+    /// With `-r`, search the files and folders that git ignores too: the
+    /// ones that a `.gitignore` file, `.git/info/exclude` or git's global
+    /// excludes file says to ignore, and the ones a `.ignore` file names.
+    /// One that is given as a file is always searched
+    #[arg(long)]
+    pub no_ignore: bool,
+
     /// Print only the parts of each line that match, each on a line of its
     /// own. With `-v` the selected lines have none, so nothing is printed
     #[arg(short = 'o', long)]
@@ -186,14 +193,25 @@ pub struct Args {
 
     /// Search the files under each folder given, in file-name order, and
     /// under the working directory when no file is given. Hidden files and
-    /// folders and binary files are left out, and symlinks found in a folder
-    /// are not followed
+    /// folders, binary files and what git ignores are left out, and symlinks
+    /// found in a folder are not followed
     #[arg(short = 'r', long)]
     pub recursive: bool,
 
     /// Select the lines that do not match
     #[arg(short = 'v', long)]
     pub invert_match: bool,
+
+    /// Match whole words only: a match counts where no letter, digit or
+    /// underscore comes right before it or right after it
+    #[arg(short = 'w', long)]
+    pub word_regexp: bool,
+
+    /// Match whole lines only: a line is selected when the pattern matches
+    /// all of it, from its first character to its last. `-w` adds nothing
+    /// to this
+    #[arg(short = 'x', long)]
+    pub line_regexp: bool,
 }
 
 /// The values of `--color`.
@@ -250,6 +268,8 @@ impl Args {
         matcher::Options {
             ignore_case: self.ignore_case,
             fixed_strings: self.fixed_strings,
+            word_regexp: self.word_regexp,
+            line_regexp: self.line_regexp,
         }
     }
 
@@ -301,6 +321,7 @@ impl Args {
         walk::Options {
             recursive: self.recursive,
             hidden: self.hidden,
+            ignore_rules: !self.no_ignore,
             include: self.include.clone(),
             exclude: self.exclude.clone(),
         }
@@ -498,6 +519,8 @@ mod tests {
         assert_eq!(args.files(), [PathBuf::from("a.txt")]);
         assert!(!args.matcher_options().ignore_case);
         assert!(!args.matcher_options().fixed_strings);
+        assert!(!args.matcher_options().word_regexp);
+        assert!(!args.matcher_options().line_regexp);
         assert!(matches!(args.search_options().output, Output::Lines));
         assert!(!args.search_options().invert);
         assert!(!args.printer_options().line_number);
@@ -586,6 +609,32 @@ mod tests {
             assert!(args.matcher_options().fixed_strings, "{flags:?}");
             assert_eq!(args.patterns(), ["foo("], "{flags:?}");
         }
+    }
+
+    #[test]
+    fn word_regexp_reaches_the_matcher_options() {
+        for flags in [&["-w"][..], &["--word-regexp"], &["-wi"], &["-vwn"], &["-w", "-w"]] {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(args.matcher_options().word_regexp, "{flags:?}");
+            assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+            assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn line_regexp_reaches_the_matcher_options() {
+        for flags in [&["-x"][..], &["--line-regexp"], &["-xi"], &["-vxn"], &["-x", "-x"]] {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(args.matcher_options().line_regexp, "{flags:?}");
+            assert!(!args.matcher_options().word_regexp, "{flags:?}");
+            assert_eq!(args.patterns(), ["foo"], "{flags:?}");
+            assert_eq!(args.files(), [PathBuf::from("a.txt")], "{flags:?}");
+        }
+        // With `-w` both reach the matcher, which goes by `-x`.
+        let args = Args::try_parse_from(["minigrep", "-wx", "foo"]).unwrap();
+        assert!(args.matcher_options().line_regexp && args.matcher_options().word_regexp);
     }
 
     #[test]
@@ -688,6 +737,24 @@ mod tests {
         assert!(args.walk_options().recursive);
 
         let args = Args::try_parse_from(["minigrep", "foo", "a", "--hidden", "--hidden"]).unwrap();
+        assert!(args.walk_options().hidden);
+        assert!(!args.walk_options().recursive);
+        assert_eq!(args.files(), [PathBuf::from("a")]);
+    }
+
+    #[test]
+    fn ignore_rules_are_gone_by_unless_no_ignore_is_given() {
+        let args = Args::try_parse_from(["minigrep", "-r", "foo"]).unwrap();
+        assert!(args.walk_options().ignore_rules);
+
+        let args = Args::try_parse_from(["minigrep", "-r", "--no-ignore", "foo"]).unwrap();
+        assert!(!args.walk_options().ignore_rules);
+        assert!(args.walk_options().recursive);
+        assert!(!args.walk_options().hidden);
+
+        let argv = ["minigrep", "foo", "a", "--no-ignore", "--no-ignore", "--hidden"];
+        let args = Args::try_parse_from(argv).unwrap();
+        assert!(!args.walk_options().ignore_rules);
         assert!(args.walk_options().hidden);
         assert!(!args.walk_options().recursive);
         assert_eq!(args.files(), [PathBuf::from("a")]);
@@ -1371,7 +1438,7 @@ mod tests {
         let cases: &[(&[&str], &str)] = &[
             (&[], "missing argument <PATTERN>"),
             (&["-n"], "missing argument <PATTERN>"),
-            (&["-x", "foo", "a.txt"], "unexpected argument '-x' found"),
+            (&["-z", "foo", "a.txt"], "unexpected argument '-z' found"),
             (
                 &["-e"],
                 "a value is required for '--regexp <PATTERN>' but none was supplied",

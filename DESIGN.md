@@ -20,8 +20,8 @@ built in is in `FEATURES.md`.
   Without `-r` it is a file that cannot be read, reported as
   `Is a directory`. The details are in "Searching folders" below.
 - Folder search leaves out hidden files and folders, the ones whose name
-  starts with a dot, unless `--hidden` is given. Every other file is
-  searched, also a git-ignored one. Ignore rules are a later, opt-in extra.
+  starts with a dot, unless `--hidden` is given. It leaves out what git
+  ignores too, unless `--no-ignore` is given. See "Ignore rules" below.
 - Folder search can be narrowed by file name: `--include GLOB` searches only
   the files whose name matches, and `--exclude GLOB` leaves out the ones
   whose name does. A file named on the command line is searched whatever the
@@ -93,6 +93,9 @@ built in is in `FEATURES.md`.
   the lines around them too. The details are in "Context lines" below.
 - A line is printed whole, unless `-o` asks for only the parts of it that
   match. The details are in "Only the matching parts" below.
+- A match can be any part of a line, unless `-w` asks for whole words or
+  `-x` for whole lines. The details are in "Whole words with `-w`" and
+  "Whole lines with `-x`" below.
 - An input is searched to its end, unless `-m` sets a limit on its selected
   lines, or `-l` or `-q` needs only the first. The details are in "A limit
   on the selected lines" below.
@@ -104,7 +107,8 @@ built in is in `FEATURES.md`.
 
 `-r` (`--recursive`) makes a folder given as a path stand for the files
 under it, to any depth. Flag and behaviour are those of `grep -r`, apart from
-the order and from hidden files and binary files, which are left out.
+the order and from hidden files, binary files and what git ignores, which
+are left out.
 
 - Without `-r` nothing changes: a folder is reported as `Is a directory` and
   the exit code is 2.
@@ -117,6 +121,8 @@ the order and from hidden files and binary files, which are left out.
   for ever. Named on the command line it is opened like any other path.
 - Under a folder a binary file is passed over without a message, unless
   `--binary` is given. See "Binary files".
+- Under a folder what git ignores is left out, unless `--no-ignore` is
+  given. See "Ignore rules".
 - A path under a folder is printed as the folder was given, with the way
   down to the file added: `tree/sub/a.txt` for `tree`, `./tree/sub/a.txt`
   for `./tree`.
@@ -206,12 +212,14 @@ Consequences:
 - `minigrep -r foo *` searches less than `minigrep -r foo`, and
   `minigrep -r foo .*` more: the shell decides which names are on the
   command line, and those are searched.
-- Git-ignored files are still searched. Build output in a folder such as
-  `target` is not hidden, and is searched.
+- Build output in a folder such as `target` is not hidden. It is left out
+  where git ignores it: see "Ignore rules".
 - The test is on the name only, on every system. The hidden attribute of
   Windows plays no part.
-- `ignore`'s walker has the same filter with the same rule for a path it is
-  started on, so the walker swap keeps this.
+- `ignore`'s walker has a filter for hidden names, with the same rule for a
+  path it is started on. It is not used. With it, a line such as `!.env` in
+  a `.gitignore` brings a hidden file back, and here only `--hidden` does
+  that. The test on the name is minigrep's own, as it was on `walkdir`.
 
 ### File-name globs
 
@@ -243,9 +251,10 @@ makes no difference.
 - Without `-r` no folder is searched, and the globs change nothing.
 - A file that the globs leave out is not searched in any mode. It gets no
   count with `-c`, and is no match.
-- The globs come on top of the other two filters. A hidden file is left out
-  unless `--hidden` is given, and a binary file unless `--binary` is, also
-  when a glob to include matches its name.
+- The globs come on top of the other filters. A hidden file is left out
+  unless `--hidden` is given, a binary file unless `--binary` is, and an
+  ignored file unless `--no-ignore` is, also when a glob to include matches
+  its name.
 
 The syntax is that of the `ignore` crate's globs:
 
@@ -299,15 +308,16 @@ Reasons:
 Consequences:
 
 - A folder cannot be left out by name. Leaving out `target` takes grep's
-  `--exclude-dir`, which is an open item in `FEATURES.md`.
+  `--exclude-dir`, which is an open item in `FEATURES.md`, or a line in an
+  ignore file.
 - A glob cannot pick files by the folder they are in. The folder is named
   as the path to search.
 - The globs are quoted on the command line, as in `--include '*.rs'`.
   Unquoted, the shell puts the names of matching files in their place.
 - `walk.rs` holds the globs, built once before the search starts, in a
   `Walk` that the inputs are asked of.
-- When the walker moves to `ignore`, the globs stay a test on the name of
-  each file it hands out.
+- The walker is `ignore`'s now, and the globs are still a test on the name
+  of each file it hands out.
 
 ### Symlinks
 
@@ -335,10 +345,154 @@ Consequences:
 - A link that points at nothing is passed over under a folder, and reported
   as `No such file or directory` when it is named.
 - There is no flag to follow links. grep has `-R` for that; if it is added,
-  `walkdir` can follow links and reports a loop as an error.
-- `walkdir` does all of this with its defaults, and `ignore`'s walker has the
-  same ones: it follows a link it is started on and no other. So the walker
-  swap does not change this, and the folder tests would fail if it did.
+  `ignore`'s walker can follow links and reports a loop as an error.
+- `ignore`'s walker does all of this with its defaults, as `walkdir` did: it
+  follows a link it is started on and no other. The walker swap did not
+  change this, and the folder tests would have failed if it had.
+
+### Ignore rules
+
+A folder search leaves out the files and folders that git ignores.
+`--no-ignore` makes the search take them in like any other.
+
+```
+minigrep -r fish .
+minigrep -r --no-ignore fish .
+```
+
+The rules are read where git reads them:
+
+- `.gitignore` files: in the folder that is searched, in the folders under
+  it, and in the folders above it up to the top of the git repository.
+- `.git/info/exclude` in the repository.
+- The file git has for all the repositories of one user. It is the one that
+  `core.excludesFile` names in `~/.gitconfig` or in
+  `$XDG_CONFIG_HOME/git/config`, and without that setting
+  `$XDG_CONFIG_HOME/git/ignore`, which is `~/.config/git/ignore` when the
+  variable is not set.
+
+And in one place that is not git's:
+
+- `.ignore` files, in the folder that is searched and in every folder under
+  it and above it. One is written like a `.gitignore`, and is what ripgrep
+  reads too. Its lines win over git's: `!wanted.log` in a `.ignore` takes
+  back in a file that `*.log` in a `.gitignore` leaves out.
+
+What holds for all of them:
+
+- A line means what it means to git. `ignored.txt` is a name at any depth,
+  `build/` a folder, `/top.txt` a path from the folder the file is in,
+  `*.log` a glob, `!keep.log` takes a file back in, and `#` starts a
+  comment. A file further down has the last word under its folder.
+- An ignored folder is not read at all, so it cannot fail to be read.
+- git's rules count only inside a git repository: where the folder, or one
+  above it, has a `.git` in it. They stop at the top of the repository, so
+  a `.gitignore` above that says nothing of the files in it. A `.ignore`
+  knows of no repository and counts for all that is below it.
+- A path named on the command line is searched whatever the rules say:
+  `minigrep -r fish target` searches `target`, and
+  `minigrep -r fish debug.log` the file. So is the working directory when
+  no path is given. Under a path that was named the rules hold again, also
+  those of the folders above it.
+- Hidden files are a matter of their own. `.git`, `.gitignore` and `.ignore`
+  are hidden and left out, with `--no-ignore` too, and `!.env` in an ignore
+  file does not bring `.env` back. With `--hidden`, the hidden files that
+  the rules do not leave out are searched, and so is the `.git` folder.
+- The globs of `--include` and `--exclude` pick among the files the rules
+  have left.
+- Without `-r` no folder is searched, no ignore file is read, and
+  `--no-ignore` changes nothing.
+- With `--no-ignore` no ignore file is read, in any of these places.
+- Nothing is printed for what is left out, in any mode, and it gets no
+  count with `-c`.
+- A line of an ignore file that cannot be used gets a warning on stderr:
+  `minigrep: tree/.gitignore: line 2: error parsing glob '[z-a]': invalid range; 'z' > 'a'`.
+  The reason is the `ignore` crate's wording. The exit code is not changed
+  by it: 0 when a line was selected, 1 when none was. The other lines of
+  the file count, and the search goes on. The message comes where the
+  folder has its place, before the lines of its files. An ignore file in a
+  folder above the one that is searched is named by its whole path.
+
+The first plan was to search git-ignored files like `grep -r` does, and to
+have a flag to leave them out. That was built, as `--gitignore`, and turned
+round on the same day: the rules are gone by unless a flag says not to.
+
+Reasons:
+
+- What git ignores under a source tree is mostly not what is looked for:
+  build output and the like. A search of this repository takes 0.003 s,
+  and 0.022 s with `--no-ignore`, which goes through the build output in
+  `target` and a tree of 6,000 files for timings in `scratch`.
+- It is what ripgrep does, and `--no-ignore` is ripgrep's name for the
+  flag. grep has nothing of the kind.
+- Naming a path is asking for it, as it is for hidden files and binary
+  files. `target` is searched by naming it, without a flag.
+- One flag stands for every place the rules are read in. Together they are
+  what git goes by, and a file that `git status` does not show is not
+  expected in the search because of where its rule is written.
+- `.ignore` files are read as well because git's rules are about what is
+  tracked, and that is not always what is worth searching. A `.ignore`
+  says it for the search alone, in either direction.
+- Outside a repository git goes by no `.gitignore`, and neither does the
+  search. A `.gitignore` in a home folder, kept there as the file for all
+  repositories, would else leave files out of every folder below it. It
+  is what ripgrep does.
+- A line that cannot be used is said, because its rule is not gone by and
+  more is searched than the rules ask for. It is no failure, and the exit
+  code stays what the search made it. It was 2 at first, and every folder
+  search in a repository with such a line then ended with 2, whatever it
+  found. Nothing is kept from being searched, and git says nothing about
+  such a line at all.
+- `ignore`'s walker reads the files and applies the rules. None of it is
+  written by hand.
+
+Consequences:
+
+- A match in an ignored file is missed with no word about it, unless
+  `--no-ignore` is given. With hidden files and binary files this is the
+  third place where minigrep leaves out a file that `grep -r` would search.
+- What is searched in a folder goes with files outside it: the ignore files
+  of the folders above, and the settings of the user. The same command can
+  search more on one machine than on another.
+- The rules alone decide, and git is not asked. A file that git tracks
+  although a rule matches it, added before the rule was written or with
+  `git add -f`, is left out.
+- A repository with a line in an ignore file that cannot be used gets the
+  warning from every folder search in it, until the line is mended or
+  `--no-ignore` is given. With `binary file matches` it is the second
+  message on stderr that does not make the exit code 2.
+- `walk.rs` hands the warning out in the stream of inputs, as it does a
+  folder that cannot be read, and `main.rs` writes it in its place.
+- Two things go wrong without a word, since `ignore` says nothing of them.
+  An ignore file that cannot be read is taken as empty. And a line that is
+  not valid UTF-8 ends the reading of its file: the lines before it count
+  and the lines from it on do not. More is searched then, not less. Both
+  are open in `FEATURES.md`.
+- With no path given, the message about a line names the file as
+  `./.gitignore`, where the files are named without `./`. The message about
+  a folder that cannot be read has had the same `./` all along. It is open
+  in `FEATURES.md`.
+- The settings of the user are found through `HOME` and `XDG_CONFIG_HOME`.
+  The tests set both.
+- The walk costs more with the rules than without: in each folder four
+  names are looked for, and each file is tried on the rules of every folder
+  above it. On a tree of 6,000 text files of 3 KB in 320 folders, with warm
+  caches on four cores, in seconds, best of 40. The rules in play were the
+  two lines of the `.gitignore` of this repository, which leave none of the
+  files out. "Before" is the walk on `walkdir`, which had no rules:
+
+  | Search | Before | `--no-ignore` | With the rules |
+  |---|---|---|---|
+  | The walk alone, no file searched | 0.011 | 0.011 | 0.018 |
+  | No line matches, `-j 1` | 0.034 | 0.034 | 0.043 |
+  | No line matches, four threads | 0.014 | 0.014 | 0.023 |
+
+  With `--no-ignore` no time changed by more than two runs differ. With
+  the rules the walk takes 1.6 times as long, so a folder search where
+  they leave nothing out is slower than it was: 1.6 times as long on four
+  threads, where the walk is most of what is left, and 1.3 times on one.
+  The timings under "Searching on several threads" are from before, and
+  are those of `--no-ignore` now. It is open in `FEATURES.md`.
 
 ## Crates
 
@@ -346,26 +500,26 @@ Consequences:
 |---|---|
 | `regex` | Matching, through `regex::bytes`. |
 | `clap` (derive) | Argument parsing, `--help`, usage errors (exit code 2). |
-| `walkdir` | Folder walking, until ignore rules are added. |
-| `ignore` | Globs for file names. Later: ignore rules and file-type filters. |
+| `walkdir` | Nothing now. It walked the folders until ignore rules were added. |
+| `ignore` | Folder walking, ignore rules, globs for file names. Later: file-type filters. |
 | `termcolor` | Coloured output. |
 | `anyhow` | Error context at the top level, such as the file path on I/O errors. |
 | `assert_cmd`, `predicates`, `tempfile` | End-to-end tests. |
 
 ### walkdir first, ignore later
 
-Folder walking starts on `walkdir`. `ignore`'s walker comes in at the stage
-where ignore rules are added, and replaces `walkdir` then. Until then only
-its glob matcher is used.
+Folder walking started on `walkdir`. `ignore`'s walker came in at the stage
+where ignore rules were added, and replaced `walkdir` then. Until then only
+its glob matcher was used.
 
 Reasons:
 
-- The default is to search everything that is not hidden. With `walkdir`
+- The default was to search everything that is not hidden. With `walkdir`
   that is one test on a name, and nothing has to be switched off.
 - `ignore` enables six filters by default (hidden files, `.gitignore`,
   `.ignore`, parent directories, global git excludes, `.git/info/exclude`).
-  Only the first is wanted. Missing one of the others would skip files
-  silently, which is the worst kind of bug in a search tool.
+  Only the first was wanted then. Missing one of the others would skip
+  files silently, which is the worst kind of bug in a search tool.
 - The cost is one small rewrite later. `ignore` uses `walkdir` underneath, so
   symlink handling, loop detection, depth limits and sorting by file name
   behave the same after the swap.
@@ -379,6 +533,22 @@ Consequences:
 - When ignore rules are added, the walker is switched to `ignore`'s. Its
   walker already handles nested `.gitignore` files, parent directories and
   git's exclude files; that is not rebuilt on top of `walkdir`.
+
+What the swap took:
+
+- One function in `walk.rs` changed, and the folder tests passed as they
+  were.
+- All six filters are turned off in one call. The five that are ignore
+  rules are then turned on together, unless `--no-ignore` is given. The
+  sixth, for hidden files, stays off: see "Hidden files".
+- `ignore` hands on what its walker says of a folder that cannot be read
+  inside an error of its own, worded `IO error for operation on PATH:
+  Permission denied (os error 13)`. `walk.rs` takes the error of the
+  operating system back out of it, so the message is the one it was.
+- With `--no-ignore` the walk takes the time it took on `walkdir`. With
+  the rules it takes longer. See the timings in "Ignore rules".
+- `walkdir` is still named in `Cargo.toml`, and nothing in `src/` uses it.
+  `ignore` uses it underneath, so it is built either way.
 
 ## Bytes throughout
 
@@ -1030,7 +1200,9 @@ Consequences:
 A pattern is handed to the `regex` crate as it was typed, so the syntax is
 that crate's. minigrep adds none of its own and translates nothing, beyond
 taking a newline in the argument as the end of one pattern and the start of
-the next (see "Several patterns" below). A pattern is matched against one
+the next (see "Several patterns" below), and beyond what `-w` and `-x` put
+on either side of it (see "Whole words with `-w`" and "Whole lines with
+`-x`" below). A pattern is matched against one
 line at a time, without the line's `\n`.
 
 These are the parts minigrep counts on. Each has a table of cases in
@@ -1307,6 +1479,219 @@ Consequences:
   thousands of letters outside ASCII goes over it and is reported as too big
   to compile. Without `-i` no pattern that fits on a command line does.
 
+### Whole words with `-w`
+
+With `-w` (`--word-regexp`) a match counts only where it is a whole word:
+where no word character comes right before it, and none right after it.
+This is grep's rule, and the flag and its long name are grep's.
+
+```
+minigrep -w fish a.txt
+```
+
+`fish` is found in `one fish`, `(fish)` and `fish, fowl`, and not in
+`catfish`, `fishing`, `fish_tank` or `fish2`.
+
+- A word character is a letter, a digit or an underscore, of any script,
+  as `\w` is. `-w caf` does not match `café`.
+- The pattern need not be a word. `-w 'red fish'` and `-w 'fo+'` are held
+  to the same rule, which looks only at what is on either side of the
+  match.
+- The rule is about the characters outside the match, whatever the match
+  starts and ends with. `-w @home` matches in `at @home` and not in
+  `me@home`, where the `e` is right before it. `\b@home\b` has that the
+  other way round.
+- A line matches if any match on it is a whole word. `-w foo` matches
+  `foobar foo` by the second `foo`, and `-w 'foo|foobar'` matches `foobar`
+  by the second branch.
+- An empty match is a whole word where it has no word character on either
+  side: on an empty line, at an end of a line next to something that is
+  not a word character, and between two such characters. So `-w ''`
+  selects `a, b` and not `a b`.
+- With several patterns, each is held to the rule on its own.
+- With `-x`, `-w` adds nothing. See "Whole lines with `-x`".
+- `-F`, `-i`, `-v`, `-c`, `-l`, `-q`, `-m` and the context flags work as
+  they do without it. With `-F` the text is plain and still has to stand
+  as a whole word. `-o` prints the whole words and colours mark them, and
+  not the same text inside a longer word.
+- `^`, `$`, `\b` and the flags in a pattern mean what they mean without
+  `-w`. A pattern that cannot be built is reported in the same words, with
+  the same place.
+- A byte that is not valid UTF-8 is no word character: `-w caf` matches
+  the line `caf\xe9`, which is `café` in Latin-1. grep in a UTF-8 locale
+  does the same.
+
+The pattern is put between two things of minigrep's own before it goes to
+the `regex` crate, in a group so that its `|` and its flags stay inside:
+
+```
+(?:\b{start-half}|\b{start})(?:PATTERN)(?:\b{end-half}|\b{end})
+```
+
+`\b{start-half}` holds where no word character comes before, and
+`\b{end-half}` where none comes after. Each looks at one side only. They
+hold nowhere next to a byte that is not valid UTF-8, which is what
+`\b{start}` and `\b{end}`, the start and the end of a word, are there
+for: they do.
+
+Where this differs from grep:
+
+- Of the parts `-o` prints, grep misses some. With `a*.` on the line
+  `a-.a-b` minigrep prints `a-`, `a` and `b`, and grep 3.11 prints `a-`
+  and `b`, though the second `a` has `.` before it and `-` after it. That
+  was so for 2 to 5 in 400 patterns made at random.
+- With several patterns or branches, grep can pass by an empty match that
+  is a whole word. `-w 'b*|\.a'` selects the line `.ab` here, by the empty
+  match at its start, and not in grep, which selects it for `-w 'b*'`.
+- Next to a byte that is not valid UTF-8, a match that itself starts or
+  ends with something that is not a word character is not found:
+  `-w @home` does not match the line `\xff@home`, and grep does. This is
+  open in `FEATURES.md`.
+- In the C locale grep takes only ASCII letters as word characters, so
+  `grep -w caf` matches `café` there. minigrep has no locale.
+
+The lines selected were the same as with `grep -E -w` for 50 patterns on a
+file of 34 lines chosen for this, and for 2,196 of 2,200 searches made at
+random from a few pieces, with one to three patterns, `-i`, `-v`, `^` and
+`$`, on lines of ASCII and of `é`. The four that differed had a pattern
+that can match nothing, and were of the second kind above.
+
+Reasons:
+
+- It is what grep does, and the lines selected are grep's.
+- The rule is inside the regex and not checked after a match is found.
+  The `regex` crate then looks for another match where the first one is
+  no whole word, at the same place or further on, which a check afterwards
+  would have to do by hand. grep checks afterwards, and that is where it
+  misses parts.
+- `\b` on both sides is not the rule: it wants a word character next to
+  it, inside the match. For a pattern that starts and ends with word
+  characters the two are the same, and for `@home` or `foo ` they are not.
+- Letters of any script are word characters because `\w` and `\b` follow
+  Unicode in a pattern, and a word should not be two things.
+- A search of blocks, `-o`, colours and several patterns need no code of
+  their own, because the search only ever sees a regex. It is the reason
+  `-F` is built the same way.
+
+Consequences:
+
+- "A pattern is handed to the `regex` crate as it was typed" has an
+  exception here. `-x` is the other.
+- A pattern that ends in a comment, as `(?x) foo # a word` does, would
+  take the `)` of its group into the comment. The regex is then built
+  with a newline before the `)`, which ends the comment and stands for
+  nothing where there can be one.
+- The two ends are kin of `\b`, and are searched for many times slower in
+  text with bytes outside ASCII. So with `-w` a block ends before the first
+  line with such a byte, as it does for `\b`. See "Passing over lines in
+  blocks".
+- The text of a pattern with `^` or `$`, and whether it is searched for in
+  blocks at all, are read off the pattern as it was typed.
+- `-w` costs about what writing `\b` on both sides costs. With `-c` on a
+  file of 30 MB with lines of 65 bytes, in seconds, best of 15. "Four
+  patterns" are `the`, `were`, `been` and `matcher`, each with its own
+  `-e`. The last row is the same file with a character outside ASCII on
+  one line in ten:
+
+  | Pattern | Lines selected with `-w` | Without `-w` | `-w` | grep 3.11 `-w` |
+  |---|---|---|---|---|
+  | `zzzz` | 0 | 0.010 | 0.011 | 0.008 |
+  | `matcher` | 93 | 0.011 | 0.011 | 0.029 |
+  | `the` | 40,219 | 0.043 | 0.059 | 0.235 |
+  | `were\|been` | 77,243 | 0.042 | 0.051 | 0.125 |
+  | `[a-z]+ing` | 39,992 | 0.084 | 0.091 | 0.183 |
+  | Four patterns | 111,025 | 0.051 | 0.080 | 0.141 |
+  | `the`, not all ASCII | 40,219 | 0.047 | 0.068 | 0.238 |
+
+  `the` is on 266,141 lines without `-w`, as part of `they`, `other` and
+  the like, so more lines are read and turned down with it than are
+  selected. `\bthe\b` took 0.061 s.
+
+### Whole lines with `-x`
+
+With `-x` (`--line-regexp`) a line is selected only when the pattern matches
+all of it, from its first character to its last. This is grep's rule, and
+the flag and its long name are grep's.
+
+```
+minigrep -x fish a.txt
+```
+
+`fish` selects the line `fish`, and not `one fish`, `fish ` or `fishing`.
+
+- The pattern is taken as a whole. `-x 'red|fish'` selects the lines `red`
+  and `fish`, and not `redfish`.
+- Any way the pattern can match will do: `-x 'a|ab'` selects `ab`.
+- The empty pattern selects the lines with nothing in them. A pattern that
+  can match nothing, such as `a*`, selects them too.
+- A `\r` before the `\n` is part of the line, as it is for `$`: `-x fish`
+  does not select `fish\r`. See "Lines that end in `\r\n`".
+- With several patterns, a line is selected when any one of them matches
+  all of it.
+- `-F`, `-i`, `-v`, `-c`, `-l`, `-q`, `-m` and the context flags work as
+  they do without it. With `-F` the line has to be the text and nothing
+  more. `-o` prints the line, since the match is all of it, and colours
+  mark all of it.
+- `-w` adds nothing to `-x`, in either order: the whole line has nothing
+  on either side of it. This is grep's rule too.
+- `^`, `$`, `\b` and the flags in a pattern mean what they mean without
+  `-x`. A pattern that cannot be built is reported in the same words, with
+  the same place.
+
+The pattern is put between `^` and `$` before it goes to the `regex` crate,
+in a group so that its `|` and its flags stay inside:
+
+```
+^(?:PATTERN)$
+```
+
+Against `grep -x`, with `-E` and with `-F`, the lines selected were the same
+for 39 patterns on a file of 19 lines chosen for this, and for 600 searches
+made at random with one to three patterns, `-i`, `-v` and `-w`, on 20,000
+lines of ASCII and of `é`. So were the parts `-o` prints, which were
+compared in the searches without `-v`. One thing differed: with `-x`, `-w`
+and `-o` together grep 3.11 prints an empty line after the parts, and
+minigrep does not.
+
+Reasons:
+
+- It is what grep does.
+- It is built as `-w` is, for the same reason: everything after the
+  matcher sees a regex, and needs no code for the flag.
+- `^` and `$` are what the search of blocks already knows how to treat.
+
+Consequences:
+
+- It is the second place, after `-w`, where a pattern is not handed to the
+  `regex` crate as it was typed.
+- A pattern that ends in a comment gets a newline before the `)`, as with
+  `-w`.
+- For the search of blocks a pattern with `-x` is a pattern with `^` and
+  `$`. A block is searched for it where it has text of three characters
+  that every match holds, and its lines are read where it has none, as for
+  `-x ''` and `-x 'red|fish'`. Plain text with `-x` is read for its text in
+  the same way. See "Patterns with `^` or `$`".
+- `-x` costs what writing `^(...)$` costs. With `-c` on a file of 30 MB,
+  in seconds, best of 15. A seventh of its 551,189 lines are empty, one in
+  fifty is `the end` and nothing more, and 111 are `matcher`. "Three
+  patterns" are `matcher`, `the end` and `zzz`, each with its own `-e`:
+
+  | Pattern | Lines selected with `-x` | Without `-x` | `-x` | grep 3.11 `-x` |
+  |---|---|---|---|---|
+  | `zzzz` | 0 | 0.009 | 0.010 | 0.024 |
+  | `matcher` | 111 | 0.010 | 0.011 | 0.025 |
+  | `the end` | 11,024 | 0.012 | 0.015 | 0.026 |
+  | `the end` with `-F` | 11,024 | 0.012 | 0.014 | 0.022 |
+  | `the .*` | 14,201 | 0.043 | 0.036 | 0.060 |
+  | `.*end` | 11,024 | 0.069 | 0.070 | 0.034 |
+  | The empty pattern | 77,150 | 0.038 | 0.030 | 0.030 |
+  | `[a-z ]+` | 474,039 | 0.039 | 0.086 | 1.436 |
+  | Three patterns | 11,135 | 0.026 | 0.034 | 0.026 |
+
+  Each took the same with `^(...)$` written by hand, within what two runs
+  differ by. `.*end` takes what it takes without `-x`, which is twice what
+  grep takes with it.
+
 ## Passing over lines in blocks
 
 Where few lines match, most of the input is lines that are neither selected
@@ -1539,7 +1924,9 @@ Reasons:
   once the text has a byte outside ASCII: `\b\d+\b` took 9 times as long on
   a block as on its lines, in text where one line in twenty had a character
   outside ASCII. So for such a regex a block ends before the first line
-  with such a byte, and that line is read.
+  with such a byte, and that line is read. The ends of a whole word that
+  `-w` asks for are of the same kind, and a block ends there with `-w`
+  too.
 - Against one line, the regex crate turns a pattern like `^[0-9]+` or
   `\s+$` down at the first byte of the line, or at the last. In a block
   every line start is a place to try and there is no text to look for
@@ -1567,7 +1954,7 @@ Consequences:
 - A pattern that the matcher keeps out of blocks is searched correctly and
   slowly. Nothing says so.
 - A regex with `\b` gains less in text with many characters outside ASCII,
-  and nothing where every line has one.
+  and nothing where every line has one. So does every search with `-w`.
 - With several patterns a block is searched once for all of them, and so
   is a line that is read.
 - `find`, `shortest_match`, `multi_line` and the rules for `^`, `$`, `\A`,
@@ -1634,9 +2021,8 @@ Reasons:
   "Order", and so is where a message stands among the lines. Holding the
   output of a file until its turn keeps both, whatever order the files are
   finished in.
-- The walk stays on one thread because it gives the order. `walkdir` has
-  no walker for several threads, and one that had would hand out the files
-  in no order.
+- The walk stays on one thread because it gives the order. `ignore` has a
+  walker for several threads, and it hands out the files in no order.
 - A file that is named stays with the first thread so that its lines are
   written as they are found. It is the one place where a single huge file
   is likely, and holding its output would cost memory for nothing: it has
@@ -1745,7 +2131,7 @@ One binary crate with seven flat modules. There is no lib crate.
 |---|---|---|
 | `src/main.rs` | `main() -> ExitCode`: parse arguments, call `run()`, print errors. `run()` opens and searches the inputs, each in its turn or ahead of it on another thread, works out the exit code and treats a broken pipe as a quiet exit. Kept thin. | `anyhow` |
 | `src/cli.rs` | The clap `Args` struct, and turning it into plain option structs. | `clap` |
-| `src/walk.rs` | The one function that turns the paths on the command line into a sorted stream of inputs to search: standard input, a file that was named or found under a folder, or a folder that could not be read. It decides what `-`, a folder and no path at all stand for, which files under a folder are left out, and says when a folder is all that is searched, which turns the file-name prefix on. It is built once, from options that can hold a glob with a mistake in it. | `walkdir`, `ignore` |
+| `src/walk.rs` | The one function that turns the paths on the command line into a sorted stream of inputs to search: standard input, a file that was named or found under a folder, a folder that could not be read, or a warning about a line of an ignore file. It decides what `-`, a folder and no path at all stand for, which files under a folder are left out, and says when a folder is all that is searched, which turns the file-name prefix on. It is built once, from options that can hold a glob with a mistake in it. | `ignore` |
 | `src/matcher.rs` | Building the `Matcher` from the pattern argument and flags: one `regex::bytes::Regex` for each pattern, and for several patterns a joined regex and a `RegexSet` that search a line or a block of lines for all of them at once. Telling whether a line matches, which parts of it do, and which lines at the start of a block do not. | `regex` |
 | `src/search.rs` | All line handling: reading bytes, splitting lines, passing over lines in blocks, stripping the line terminator, binary detection, invert, count, context, asking for the parts of a line, the limit on selected lines. | none |
 | `src/printer.rs` | Output: `path:line:text`, the parts of a line each on a line of its own, the `--` between groups, headings, colour and when to use it, writing bytes. Printing the lines of a file into memory, and writing them out later. | `termcolor` |
@@ -1852,7 +2238,12 @@ Unit tests never touch the disk and never start a process.
   part of the pattern syntax, what matches on a line that is not valid UTF-8,
   invalid patterns returning their place and reason, several patterns in
   one argument, and plain text with `-F`: each special character taken as
-  itself, with `-i`, and with bytes that are not valid UTF-8. The parts of a
+  itself, with `-i`, and with bytes that are not valid UTF-8. Whole words
+  with `-w`: a table of what is a whole word and what is not, with every
+  kind of character on either side, with the other flags, with several
+  patterns each way they are looked for, the parts of a line, a pattern
+  that ends in a comment, and an invalid pattern. Whole lines with `-x`:
+  the same tables, and that `-w` adds nothing. The parts of a
   line: left to right, none empty or overlapping, anchors, and which part
   comes next with several patterns. For several patterns: which lists are
   joined and which have a set, and for 21 lists of patterns that the
@@ -1862,7 +2253,10 @@ Unit tests never touch the disk and never start a process.
   no line that matches may be among the lines called clear, and tables of
   which patterns are searched for in blocks at all, of the text of a
   pattern with `^` or `$`, of how frequent a text has to be for a block
-  not to be searched, and of which patterns can match a `\n`.
+  not to be searched, and of which patterns can match a `\n`. The same
+  for whole words: no line that matches among the lines called clear,
+  and where a block is cut off. And for whole lines, with which patterns
+  are searched for in blocks.
 - `cli.rs`: clap's `debug_assert()` on the argument definition, and a few
   `try_parse_from` cases for defaults and conflicting flags, such as `-C`
   with `-A`. For `-NUM`: what the arguments are rewritten to, and which
@@ -1870,8 +2264,11 @@ Unit tests never touch the disk and never start a process.
   a NUM above the bound.
 - `walk.rs`: tables of cases for the globs: what a glob matches, each part
   of the syntax, the globs that cannot be used, and which files are searched
-  when `--include` and `--exclude` come together. The walking itself has no
-  unit tests, since it needs a disk, and is covered end to end.
+  when `--include` and `--exclude` come together. What an error of the
+  walker is reported as: the error of the operating system for a folder,
+  and one warning for each line of an ignore file that cannot be used. The
+  walking itself has no unit tests, since it needs a disk, and is covered
+  end to end.
 - `threads.rs`: the order of what is handed back, with items that take
   different times, for several numbers of threads and of items. An item
   that is not for a thread keeps its place. How far ahead items are taken,
@@ -1895,19 +2292,34 @@ gets one test; combinations stay in the unit tests.
   reported when named.
 - One smoke test per flag, proving it is wired from the command line to the
   output.
+- `-w`: a word alone and inside longer words, a pattern that starts or ends
+  with something that is not a word character, with each of the other
+  flags, the parts `-o` prints, an invalid pattern, and a file many times
+  the size of the read buffer with lines outside ASCII in it.
+- `-x`: a line that is the pattern and lines that hold it, a pattern with
+  branches, the empty pattern, a line that ends in `\r`, with each of the
+  other flags and with `-w`, an invalid pattern, and a file many times the
+  size of the read buffer.
 - One test per part of the pattern syntax, proving the pattern reaches the
   regex the way it was typed.
 - Folder search: recursion, hidden files left out and taken in with
-  `--hidden`, a hidden path given directly, git-ignored files included,
+  `--hidden`, a hidden path given directly,
   `--include` and `--exclude` alone, repeated and together, a file given
   directly, no path at all, file-name prefixes, sorted order,
   symlinks named and found, a socket, a folder that cannot be read, and the
-  file the output goes to. These tests stay unchanged through the `walkdir` to
-  `ignore` swap. A tree of 400 files, which is many times what one thread
+  file the output goes to. These tests passed unchanged through the swap
+  from `walkdir` to `ignore`, and all but the one on git-ignored files when
+  the rules became the default. A tree of 400 files, which is many times what one thread
   is handed at a time: the order of the output in each mode, the `--`
   between files, a file with more output than is held in memory, messages
   on stderr in their place among the lines, and named files and standard
   input between two folders.
+- Ignore rules: each kind of line in a `.gitignore` and one further down,
+  `.git/info/exclude` and the file for all repositories, `.ignore` files,
+  a path given directly and no path at all, a repository inside another,
+  hidden files, `--include` and `--exclude`, a run without `-r`, an
+  ignored folder that cannot be read, a line that cannot be used, and
+  `--no-ignore` with every one of those places in play.
 - `-j`: the same output on that tree for eight numbers of threads, how
   many threads there are for each way to write the flag, a run without
   `-r`, and a NUM that is not a number.
@@ -1958,6 +2370,11 @@ tests/cli/
   variable only for tests under `tests/`.
 - Each command runs with the temp dir as its working directory, so paths in
   the output are short and stable.
+- Each temp dir has an empty `.git` folder, and each command has `HOME` and
+  `XDG_CONFIG_HOME` set to a `home` folder in the temp dir, which is there
+  only when a test makes it. A folder search goes by ignore rules, and
+  without these two the `.gitignore` of this repository and the settings
+  of whoever runs the tests would be among them.
 - Commands are built with the `cargo_bin_cmd!` macro. `Command::cargo_bin` is
   deprecated in this `assert_cmd` version.
 
@@ -1980,6 +2397,12 @@ Which threads a test of a folder search without `-j` runs on goes with the
 machine. On one core the same tests pass on one thread, which was checked
 with `taskset -c 0`.
 
+That a folder search does not go by a `.gitignore` outside a git repository.
+The tests run under `target/tmp`, which is inside the repository of minigrep
+itself, and the repo rules keep every file inside it, so there is no folder
+to try it in. It was not checked by hand either. That the rules of a
+repository stop at its top is tested, with one repository inside another.
+
 ## What minigrep won't do
 
 - **UTF-16 or other encodings.** There is no encoding crate. Files are
@@ -1991,11 +2414,10 @@ with `taskset -c 0`.
 - **A library API.** minigrep is a binary only.
 - **Crates beyond `Cargo.toml`.** This includes `memchr` and `bstr`, even
   though both are in the lockfile as transitive dependencies.
-- **Skipping git-ignored files by default.**
 
 ## Not decided yet
 
 - Whether the walk is spread over threads too, and how the order is kept
   then. It is what takes the time in a folder search now. `ignore`'s walker
-  for several threads becomes an option with the walker swap, and it hands
-  out the files in no order.
+  for several threads has been an option since the walker swap, and it
+  hands out the files in no order.

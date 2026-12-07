@@ -4,6 +4,297 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### Ignore rules, `-w` and `-x`, checked over at the end of the day (2026-12-07)
+
+No change to the code. The work since the check of stage 6 is the three
+entries below, each written when its change was done: a folder search
+leaves out what git ignores, `-w`, and `-x`. This entry is the check at
+the end.
+
+#### Checked
+
+- The whole test suite passes: 298 unit tests and 265 end-to-end tests.
+  It was run four times on four cores and once on one core, and no test
+  failed in any run. Nothing had to be fixed. The build gives no warning,
+  and the release build is made.
+- What the three entries report as done was run by hand once more: what
+  `-r` leaves out and `--no-ignore` takes in, a path that is named, a
+  `!.env` line, the warning for a line that cannot be used with exit
+  codes 0 and 1, whole words, and whole lines. Each did what its ticked
+  item in `FEATURES.md` says. No other item could be ticked.
+- 24 of the 26 open items of stages 1 to 5 in `FEATURES.md` were run
+  again, and each is still open. The two left out are standard input
+  that is also the output, which fills the disk, and the test of colour
+  on a terminal. Of stage 7, the ignore file that cannot be read and the
+  line that is not valid UTF-8 were run again, and are as their items
+  say.
+- The open items of stage 6 were not timed again.
+
+#### Changed
+
+- `FEATURES.md`, stage 4: the open item on `--exclude-dir` now says that
+  a line in a `.ignore` file leaves a folder out.
+- `FEATURES.md`, stage 6: the open item on the walk now says that its
+  times are those of `--no-ignore`.
+
+#### Found and left open
+
+New items in `FEATURES.md`. Nothing was changed for them.
+
+- A pattern that starts with `.*` takes twice the time grep takes:
+  `.*end` with `-c` on 30 MB took 0.068 s against 0.034 s, and 0.071 s
+  against 0.033 s with `-x`. `end$` took 0.015 s against 0.029 s. The
+  entry on `-x` had the first in its table only. It was timed again for
+  this check, on a file made like the one of that entry, which was not
+  kept. It was not looked into. Stage 6.
+- Three patterns with `-x` took 0.032 s against 0.026 s in grep, and
+  0.024 s against 0.081 s without `-x`. The entry on `-x` had this in its
+  table only. Stage 6.
+- That a `.gitignore` outside any git repository is not gone by is
+  neither tested nor tried by hand. The entry on ignore rules had this
+  under "Not done", and `FEATURES.md` did not. Stage 7.
+- `walkdir` is still named in `Cargo.toml` and not used. The same entry
+  had this under "Not done" too. Stage 7.
+
+### `-x` matches whole lines only (2026-12-07)
+
+Not an item of `FEATURES.md` until now. It is in stage 3, ticked.
+
+#### Added
+
+- `-x` (`--line-regexp`) selects a line only when the pattern matches all
+  of it, from its first character to its last. `minigrep -x fish` selects
+  the line `fish`, and not `one fish`, `fish ` or `fishing`. The rule and
+  both names are grep's.
+- The pattern is taken as a whole: `-x 'red|fish'` selects the lines `red`
+  and `fish`, and not `redfish`. The empty pattern selects the lines with
+  nothing in them.
+- It works with `-F`, `-i`, `-v`, `-c`, `-l`, `-q`, `-m`, `-e` and the
+  context flags as they are. `-o` prints the line, and colours mark all
+  of it. `-w` adds nothing to it, as in grep.
+- Against `grep -x`, with `-E` and with `-F`, the lines selected and the
+  parts `-o` prints were the same for 39 patterns on a file chosen for
+  this and for 600 searches made at random. With `-x`, `-w` and `-o`
+  together grep prints one empty line more, which is all that differed.
+
+#### Changed
+
+- With `-x` the pattern goes to the `regex` crate as `^(?:PATTERN)$`. It
+  is built by what builds a whole word for `-w`, which now takes what to
+  put on either side.
+- For the search of blocks a pattern with `-x` is one with `^` and `$`: a
+  block is searched for it where it has text of three characters or more
+  to look for, and its lines are read where it has none.
+- `-x` is no longer an unknown flag. Nothing else that was accepted has
+  changed, and `-e -x` still searches for `-x`.
+- With `-c` on a file of 30 MB, in seconds, best of 15:
+
+  | Pattern | Without `-x` | `-x` | grep 3.11 `-x` |
+  |---|---|---|---|
+  | `zzzz` | 0.009 | 0.010 | 0.024 |
+  | `matcher` | 0.010 | 0.011 | 0.025 |
+  | `the end` | 0.012 | 0.015 | 0.026 |
+  | `the .*` | 0.043 | 0.036 | 0.060 |
+  | `.*end` | 0.069 | 0.070 | 0.034 |
+  | `[a-z ]+` | 0.039 | 0.086 | 1.436 |
+  | Three patterns | 0.026 | 0.034 | 0.026 |
+
+  Each took the same with `^(...)$` written by hand. Searches without
+  `-x` are built as they were.
+- `DESIGN.md` has the rule, how it is built and the reasons under "Whole
+  lines with `-x`".
+- `README.md` and `--help` have the flag.
+- Unit tests in `matcher.rs`: tables of what is a whole line, with the
+  other flags, with `-w`, several patterns, the parts of a line, a
+  pattern that ends in a comment, an invalid pattern, and blocks. Four
+  patterns as whole lines in the test in `search.rs` that runs each
+  search with blocks and without. One test in `cli.rs`. Six end-to-end
+  tests in `flags.rs` and one in `color.rs`.
+- The suite is 298 unit tests and 265 end-to-end tests. It was run three
+  times on four cores and once on one core, and no test failed.
+
+### `-w` matches whole words only (2026-12-07)
+
+The open item of stage 3 of `FEATURES.md`.
+
+#### Added
+
+- `-w` (`--word-regexp`) makes a match count only where it is a whole
+  word: where no letter, digit or underscore comes right before it, and
+  none right after it. `minigrep -w fish` finds `one fish` and `(fish)`,
+  and not `catfish`, `fishing` or `fish_tank`. The rule and both names
+  are grep's.
+- The rule looks at what is on either side of the match, whatever the
+  pattern is. `-w @home` matches in `at @home` and not in `me@home`. A
+  line matches if any match on it is a whole word, so `-w foo` matches
+  `foobar foo`.
+- A word character is a letter, a digit or an underscore of any script,
+  as `\w` is: `-w caf` does not match `café`. A byte that is not valid
+  UTF-8 is none.
+- It works with `-F`, `-i`, `-v`, `-c`, `-l`, `-q`, `-m`, `-e` and the
+  context flags as they are. `-o` prints the whole words, and colours
+  mark them.
+- The lines selected are those of `grep -E -w`: for 50 patterns on a file
+  chosen for this, and for 2,196 of 2,200 searches made at random. The
+  other four are a case where grep passes by an empty match.
+
+#### Changed
+
+- With `-w` the pattern goes to the `regex` crate between
+  `(?:\b{start-half}|\b{start})` and `(?:\b{end-half}|\b{end})`, in a
+  group. It is the one place where a pattern is not handed on as it was
+  typed. Everything else sees a regex as before: the search of blocks,
+  `-o`, colours and several patterns have no code for `-w`.
+- A block ends before the first line with a byte outside ASCII with
+  `-w`, as it does for a pattern with `\b`.
+- With `-c` on a file of 30 MB, in seconds, best of 15:
+
+  | Pattern | Without `-w` | `-w` | grep 3.11 `-w` |
+  |---|---|---|---|
+  | `zzzz` | 0.010 | 0.011 | 0.008 |
+  | `matcher` | 0.011 | 0.011 | 0.029 |
+  | `the` | 0.043 | 0.059 | 0.235 |
+  | `were\|been` | 0.042 | 0.051 | 0.125 |
+  | `[a-z]+ing` | 0.084 | 0.091 | 0.183 |
+  | Four patterns | 0.051 | 0.080 | 0.141 |
+
+  `\bthe\b` took 0.061 s. Searches without `-w` are built as they were.
+- `DESIGN.md` has the rule, how it is built, where it differs from grep
+  and the reasons under "Whole words with `-w`".
+- `README.md` and `--help` have the flag.
+- Unit tests in `matcher.rs`: tables of what is a whole word, with the
+  other flags, several patterns, the parts of a line, a pattern that ends
+  in a comment, an invalid pattern, and blocks. Six patterns as whole
+  words in the test in `search.rs` that runs each search with blocks and
+  without. One test in `cli.rs`. Six end-to-end tests in `flags.rs` and
+  one in `color.rs`.
+- The suite is 289 unit tests and 258 end-to-end tests. It was run three
+  times on four cores and once on one core, and no test failed.
+- `FEATURES.md` has the item ticked.
+
+#### Found and left open
+
+New items in stage 3 of `FEATURES.md`.
+
+- Next to a byte that is not valid UTF-8, a match that itself starts or
+  ends with something that is not a word character is not a whole word
+  here, and is one in grep: `-w @home` does not match `\xff@home`. The
+  `regex` crate has nothing that says "no word character before" and
+  holds after such a byte. `-w home` does match `\xffhome`.
+
+Not items, since grep is the one that is off: of the parts `-o` prints
+with `-w`, grep misses some that minigrep prints, in 2 to 5 of 400
+patterns made at random. `DESIGN.md` has an example.
+
+### A folder search leaves out what git ignores, and `--no-ignore` takes it in (2026-12-07)
+
+The first two items of stage 7 of `FEATURES.md`. A search with `-r` went
+through everything that is not hidden, build output in `target` included.
+
+#### Added
+
+- `--no-ignore` makes `-r` search the files and folders that git ignores
+  too. With it no ignore file is read.
+
+#### Changed
+
+- A search with `-r` leaves out the files and folders that git ignores.
+  Before, every file that is not hidden was searched. The plan in
+  `DESIGN.md` and `FEATURES.md` was a flag to ask for this, and it was
+  built that way first, as `--gitignore`. It was turned round on the same
+  day, and there is no `--gitignore`.
+- The rules are read where git reads them: `.gitignore` files in the
+  folder that is searched, under it and above it up to the top of the
+  repository, `.git/info/exclude`, and the file for all the repositories
+  of a user, which `core.excludesFile` names or which is
+  `~/.config/git/ignore`. `.ignore` files are read too, and their lines
+  win over git's.
+- git's rules count only inside a git repository, and a `.gitignore`
+  above the top of one says nothing of the files in it.
+- An ignored folder is not read. Nothing is printed for what is left out,
+  in any mode.
+- A file or folder named on the command line is searched whatever the
+  rules say, and so is the working directory when no path is given:
+  `minigrep -r fish target` searches `target`.
+- A hidden file stays left out unless `--hidden` is given, also when a
+  line such as `!.env` names it. `--include` and `--exclude` pick among
+  the files the rules have left. Without `-r` nothing has changed.
+- A line of an ignore file that cannot be used gets a warning on stderr,
+  and the search goes on:
+  `minigrep: tree/.gitignore: line 2: error parsing glob '[z-a]': invalid range; 'z' > 'a'`.
+  The exit code is not changed by it. It was 2 at first, which every
+  folder search in a repository with such a line would then have ended
+  with.
+- The folders are walked by the `ignore` crate, where `walkdir` walked
+  them. `walk.rs` turns every filter of `ignore` off, and then the five
+  that are ignore rules on, unless `--no-ignore` is given. The test for
+  hidden names is still minigrep's own.
+- With `--no-ignore`, what is printed is what it was before. The message
+  for a folder that cannot be read is still the operating system's:
+  `ignore` wraps it, and `walk.rs` takes it back out.
+- The warning is printed with the control characters of the line
+  escaped, as the name of a file is in a message.
+- `walk.rs` hands out a warning in the stream of inputs, next to a
+  folder that cannot be read, and `main.rs` writes it in its place
+  without making the exit code 2.
+- A folder search where the rules leave nothing out is slower than it
+  was. On a tree of 6,000 files in 320 folders, on four cores, in seconds,
+  best of 40. "Before" is the walk on `walkdir`:
+
+  | Search | Before | `--no-ignore` | With the rules |
+  |---|---|---|---|
+  | The walk alone, no file searched | 0.011 | 0.011 | 0.018 |
+  | No line matches, `-j 1` | 0.034 | 0.034 | 0.043 |
+  | No line matches, four threads | 0.014 | 0.014 | 0.023 |
+
+  Where they leave much out it is faster: a search of this repository,
+  with `target` and `scratch` left out, took 0.003 s, and 0.022 s with
+  `--no-ignore`.
+- `DESIGN.md` has the rules, the reasons and what follows from them under
+  "Ignore rules", and what the swap took under "walkdir first, ignore
+  later". "Skipping git-ignored files by default" is gone from "What
+  minigrep won't do". The other places that spoke of the swap as still to
+  come, or of git-ignored files as searched, now say what was done.
+- `README.md` and `--help` have the flag, and say of `-r` what it leaves
+  out.
+- Unit tests in `walk.rs` for what an error of the walker is reported as,
+  and one in `cli.rs` for the flag. In `tests/cli/walk.rs`, ten new
+  end-to-end tests, and the test that git-ignored files are searched is
+  now the test of `--no-ignore`. The other folder tests are as they were.
+- Every temp dir of the end-to-end tests now has an empty `.git` folder,
+  and every command a home folder of its own, in `tests/cli/util.rs`.
+  Without them the `.gitignore` of this repository and the settings of
+  whoever runs the tests would say what a test searches.
+- The suite is 279 unit tests and 251 end-to-end tests. It was run three
+  times on four cores and once on one core, and no test failed.
+- `FEATURES.md` has the two items ticked, with the rules that came with
+  them, and new ones for what is left.
+
+#### Not done
+
+- `walkdir` is still named in `Cargo.toml`. Nothing in `src/` uses it
+  now. `Cargo.toml` and `Cargo.lock` were left as they are.
+- That a `.gitignore` outside any git repository is not gone by was not
+  tried. Every folder that can be written to here is inside the
+  repository of minigrep. `DESIGN.md` has this under "Not covered by
+  tests".
+
+#### Found and left open
+
+New items in `FEATURES.md`. Nothing was changed for them.
+
+- The walk takes 1.6 times as long with the rules as with `--no-ignore`.
+  Stage 7.
+- An ignore file that cannot be read is taken as empty, and a line of one
+  that is not valid UTF-8 ends the reading of the file. `ignore` says
+  nothing of either, so more is searched than the rules ask for, without
+  a word. Stage 7.
+- With `-r` and no path, a folder that cannot be read is named with a
+  `./` in front, as in `minigrep: ./locked: Permission denied`, where its
+  files are named without and grep says `locked`. This was so before
+  today. The message about a line of an ignore file has the same `./`.
+  Stage 4.
+
 ### Stage 6 so far, checked over at the end of the day (2026-12-07)
 
 No change to the code. The day's work is the five "Speed" entries below,

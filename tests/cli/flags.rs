@@ -202,6 +202,347 @@ fn v_exits_1_when_every_line_matches() {
 }
 
 #[test]
+fn w_matches_whole_words_only() {
+    let dir = dir();
+    let content = "one fish\ncatfish\nfishing\nfish_tank\nfish2\n\
+                   red fish, blue fish\n(fish)\nFish\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    for flag in ["-w", "--word-regexp"] {
+        minigrep(&dir)
+            .args([flag, "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("one fish\nred fish, blue fish\n(fish)\n")
+            .stderr("");
+    }
+    // Without the flag the word can be part of a longer one.
+    minigrep(&dir)
+        .args(["-c", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("7\n");
+}
+
+// As in grep, the match has to have no word character on either side of
+// it. The pattern can be more than a word, and can start or end with
+// something that is not a word character.
+#[test]
+fn w_goes_by_what_is_on_either_side_of_the_match() {
+    let dir = dir();
+    let content = "at @home\nme@home\nfoo bar\nfoo  bar\nfoobar baz\nxfoobar baz\n\
+                   caf\u{e9}\ncaf\u{e9}s\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    let cases = [
+        ("@home", "at @home\n"),
+        ("foo ", "foo  bar\n"),
+        ("foo.*", "foo bar\nfoo  bar\nfoobar baz\n"),
+        ("fo+|bar", "foo bar\nfoo  bar\n"),
+        ("caf", ""),
+        ("caf.", "caf\u{e9}\n"),
+        ("^foo", "foo bar\nfoo  bar\n"),
+        ("baz$", "foobar baz\nxfoobar baz\n"),
+    ];
+    for (pattern, expected) in cases {
+        let code = if expected.is_empty() { 1 } else { 0 };
+        minigrep(&dir)
+            .args(["-w", pattern, "a.txt"])
+            .assert()
+            .code(code)
+            .stdout(expected)
+            .stderr("");
+    }
+}
+
+#[test]
+fn w_exits_1_when_the_pattern_only_matches_inside_longer_words() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "catfish\nfishing\nfish_tank\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[(&["-w"], ""), (&["-w", "-c"], "0\n"), (&["-w", "-o"], "")];
+    for &(flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["fish", "a.txt"])
+            .assert()
+            .code(1)
+            .stdout(expected)
+            .stderr("");
+    }
+}
+
+#[test]
+fn w_works_with_each_of_the_other_flags() {
+    let dir = dir();
+    let content = "one fish\ncatfish\nred fish, blue fish\nFISH\na.b fish\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    fs::write(dir.path().join("b.txt"), "fishing\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["-w", "-i", "fish"], "one fish\nred fish, blue fish\nFISH\na.b fish\n"),
+        (&["-w", "-v", "fish"], "catfish\nFISH\n"),
+        (&["-w", "-n", "fish"], "1:one fish\n3:red fish, blue fish\n5:a.b fish\n"),
+        (&["-w", "-c", "fish"], "3\n"),
+        (&["-w", "-l", "fish"], "a.txt\n"),
+        (&["-w", "-q", "fish"], ""),
+        (&["-w", "-o", "fish"], "fish\nfish\nfish\nfish\n"),
+        (&["-w", "-o", "[a-z]+fish|fish"], "fish\ncatfish\nfish\nfish\nfish\n"),
+        (&["-w", "-m", "1", "fish"], "one fish\n"),
+        (&["-w", "-A", "1", "blue fish"], "red fish, blue fish\nFISH\n"),
+        (&["-w", "-F", "a.b"], "a.b fish\n"),
+        (&["-w", "-F", "a."], ""),
+        (&["-w", "-e", "cat", "-e", "blue"], "red fish, blue fish\n"),
+        (&["-w", "one\nFISH"], "one fish\nFISH\n"),
+        (&["-wivn", "fish"], "2:catfish\n"),
+    ];
+    for &(arguments, expected) in cases {
+        let code = if expected.is_empty() && !arguments.contains(&"-q") { 1 } else { 0 };
+        minigrep(&dir)
+            .args(arguments)
+            .arg("a.txt")
+            .assert()
+            .code(code)
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    // With several files, each line has its file name.
+    minigrep(&dir)
+        .args(["-w", "-c", "fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:3\nb.txt:0\n")
+        .stderr("");
+}
+
+// The pattern is put between two things of minigrep's own, and what is
+// wrong with it is still said of the pattern as it was typed.
+#[test]
+fn w_names_an_invalid_pattern_as_without_it() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "fish\n").unwrap();
+    let plain = minigrep(&dir).args(["fi(sh", "a.txt"]).output().unwrap();
+    let whole = minigrep(&dir).args(["-w", "fi(sh", "a.txt"]).output().unwrap();
+    assert_eq!(whole.status.code(), Some(2));
+    assert_eq!(whole.stdout, b"");
+    assert_eq!(whole.stderr, plain.stderr);
+    assert!(String::from_utf8(whole.stderr).unwrap().contains("fi(sh"));
+}
+
+// Many times what is read at once, so that most lines are passed over in
+// blocks. One line in a hundred has the word, and as many have it inside
+// a longer one. Some lines have a character outside ASCII, which is where
+// a block ends when word characters are asked about.
+#[test]
+fn w_finds_the_whole_words_of_a_large_file() {
+    let dir = dir();
+    let mut content = String::new();
+    let mut expected = String::new();
+    for number in 0..40_000 {
+        let line = match number % 100 {
+            7 => format!("line {number} has a fish in it\n"),
+            31 => format!("line {number} has a catfish in it\n"),
+            53 => format!("line {number} is d\u{e9}j\u{e0} vu\n"),
+            77 => format!("line {number} has caf\u{e9} fish\n"),
+            90 => format!("line {number} has fish\u{e9}\n"),
+            _ => format!("line {number} of plain filler text\n"),
+        };
+        if matches!(number % 100, 7 | 77) {
+            expected.push_str(&line);
+        }
+        content.push_str(&line);
+    }
+    fs::write(dir.path().join("big.txt"), &content).unwrap();
+    minigrep(&dir)
+        .args(["-w", "fish", "big.txt"])
+        .assert()
+        .success()
+        .stdout(expected)
+        .stderr("");
+    minigrep(&dir)
+        .args(["-w", "-c", "-v", "fish", "big.txt"])
+        .assert()
+        .success()
+        .stdout("39200\n")
+        .stderr("");
+    // Under a folder, where the file is searched on another thread.
+    minigrep(&dir)
+        .args(["-r", "-w", "-c", "fish"])
+        .assert()
+        .success()
+        .stdout("big.txt:800\n")
+        .stderr("");
+}
+
+#[test]
+fn x_matches_whole_lines_only() {
+    let dir = dir();
+    let content = "fish\none fish\nfish \n fish\nfishing\nFish\n\nfish\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    for flag in ["-x", "--line-regexp"] {
+        minigrep(&dir)
+            .args([flag, "-n", "fish", "a.txt"])
+            .assert()
+            .success()
+            .stdout("1:fish\n8:fish\n")
+            .stderr("");
+    }
+    // Without the flag the pattern can match a part of the line.
+    minigrep(&dir)
+        .args(["-c", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("6\n");
+}
+
+// As in grep, the pattern is taken as a whole: every branch of it has to
+// match the line from its first character to its last.
+#[test]
+fn x_holds_the_whole_pattern_to_the_whole_line() {
+    let dir = dir();
+    let content = "red\nred fish\nfish\nredfish\nab\n\n  \nfish\r\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    let cases = [
+        ("red|fish", "red\nfish\n"),
+        ("red.*", "red\nred fish\nredfish\n"),
+        ("a|ab", "ab\n"),
+        ("", "\n"),
+        (" *", "\n  \n"),
+        ("fish.", "fish\r\n"),
+        ("^red$", "red\n"),
+        ("re", ""),
+    ];
+    for (pattern, expected) in cases {
+        let code = if expected.is_empty() { 1 } else { 0 };
+        minigrep(&dir)
+            .args(["-x", pattern, "a.txt"])
+            .assert()
+            .code(code)
+            .stdout(expected)
+            .stderr("");
+    }
+}
+
+#[test]
+fn x_exits_1_when_the_pattern_matches_only_a_part_of_each_line() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "one fish\nfishing\nfish \n").unwrap();
+    let cases: &[(&[&str], &str)] = &[(&["-x"], ""), (&["-x", "-c"], "0\n"), (&["-x", "-o"], "")];
+    for &(flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["fish", "a.txt"])
+            .assert()
+            .code(1)
+            .stdout(expected)
+            .stderr("");
+    }
+}
+
+#[test]
+fn x_works_with_each_of_the_other_flags() {
+    let dir = dir();
+    let content = "fish\none fish\nFISH\na.b\naxb\nfish\n";
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    fs::write(dir.path().join("b.txt"), "fishing\n").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["-x", "-i", "fish"], "fish\nFISH\nfish\n"),
+        (&["-x", "-v", "fish"], "one fish\nFISH\na.b\naxb\n"),
+        (&["-x", "-n", "fish"], "1:fish\n6:fish\n"),
+        (&["-x", "-c", "fish"], "2\n"),
+        (&["-x", "-l", "fish"], "a.txt\n"),
+        (&["-x", "-q", "fish"], ""),
+        (&["-x", "-o", "fish"], "fish\nfish\n"),
+        (&["-x", "-o", ".*fish"], "fish\none fish\nfish\n"),
+        (&["-x", "-m", "1", "fish"], "fish\n"),
+        (&["-x", "-A", "1", "FISH"], "FISH\na.b\n"),
+        (&["-x", "a.b"], "a.b\naxb\n"),
+        (&["-x", "-F", "a.b"], "a.b\n"),
+        (&["-x", "-F", "a."], ""),
+        (&["-x", "-e", "axb", "-e", "FISH"], "FISH\naxb\n"),
+        (&["-x", "one\nFISH"], "FISH\n"),
+        (&["-xivn", "fish"], "2:one fish\n4:a.b\n5:axb\n"),
+        // `-w` adds nothing to it, in either order.
+        (&["-x", "-w", "one fish"], "one fish\n"),
+        (&["-w", "-x", "fish"], "fish\nfish\n"),
+        (&["-wx", "one"], ""),
+    ];
+    for &(arguments, expected) in cases {
+        let code = if expected.is_empty() && !arguments.contains(&"-q") { 1 } else { 0 };
+        minigrep(&dir)
+            .args(arguments)
+            .arg("a.txt")
+            .assert()
+            .code(code)
+            .stdout(expected.to_string())
+            .stderr("");
+    }
+    // With several files, each line has its file name.
+    minigrep(&dir)
+        .args(["-x", "-c", "fish", "a.txt", "b.txt"])
+        .assert()
+        .success()
+        .stdout("a.txt:2\nb.txt:0\n")
+        .stderr("");
+}
+
+#[test]
+fn x_names_an_invalid_pattern_as_without_it() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "fish\n").unwrap();
+    let plain = minigrep(&dir).args(["fi(sh", "a.txt"]).output().unwrap();
+    let whole = minigrep(&dir).args(["-x", "fi(sh", "a.txt"]).output().unwrap();
+    assert_eq!(whole.status.code(), Some(2));
+    assert_eq!(whole.stdout, b"");
+    assert_eq!(whole.stderr, plain.stderr);
+    assert!(String::from_utf8(whole.stderr).unwrap().contains("fi(sh"));
+}
+
+// Many times what is read at once, so that most lines are passed over in
+// blocks. One line in a hundred is the pattern and nothing else, and as
+// many have it with more around it.
+#[test]
+fn x_finds_the_whole_lines_of_a_large_file() {
+    let dir = dir();
+    let mut content = String::new();
+    let mut numbers = String::new();
+    for number in 0..40_000 {
+        match number % 100 {
+            7 => {
+                content.push_str("a fish\n");
+                numbers.push_str(&format!("{}:a fish\n", number + 1));
+            }
+            31 => content.push_str("a fish \n"),
+            53 => content.push_str("not a fish\n"),
+            77 => content.push_str("a fish\r\n"),
+            _ => content.push_str(&format!("line {number} of plain filler text\n")),
+        }
+    }
+    fs::write(dir.path().join("big.txt"), &content).unwrap();
+    minigrep(&dir)
+        .args(["-x", "-n", "a fish", "big.txt"])
+        .assert()
+        .success()
+        .stdout(numbers)
+        .stderr("");
+    minigrep(&dir)
+        .args(["-x", "-c", "-F", "a fish", "big.txt"])
+        .assert()
+        .success()
+        .stdout("400\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-x", "-c", "-v", "a fish", "big.txt"])
+        .assert()
+        .success()
+        .stdout("39600\n")
+        .stderr("");
+    // Under a folder, where the file is searched on another thread.
+    minigrep(&dir)
+        .args(["-r", "-x", "-c", "a fish.?"])
+        .assert()
+        .success()
+        .stdout("big.txt:1200\n")
+        .stderr("");
+}
+
+#[test]
 fn fixed_strings_takes_the_pattern_as_plain_text() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "a.b\naxb\nfoo(bar)\nfoo\n2 * 3\n").unwrap();

@@ -86,6 +86,33 @@ fn color_always_colors_the_parts_that_match() {
         .stderr("");
 }
 
+// With `-w` a part is a whole word, and the word inside a longer one is
+// not coloured.
+#[test]
+fn color_always_colors_whole_words_with_w() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "fish, catfish, fish\ncatfish\n").unwrap();
+    minigrep(&dir)
+        .args(["--color=always", "-w", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout(format!("{MATCH}fish{END}, catfish, {MATCH}fish{END}\n"))
+        .stderr("");
+}
+
+// With `-x` the part is the line.
+#[test]
+fn color_always_colors_the_whole_line_with_x() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "fish\none fish\ntwo fish\n").unwrap();
+    minigrep(&dir)
+        .args(["--color=always", "-x", "fish|one .*", "a.txt"])
+        .assert()
+        .success()
+        .stdout(format!("{MATCH}fish{END}\n{MATCH}one fish{END}\n"))
+        .stderr("");
+}
+
 #[test]
 fn the_last_color_flag_counts() {
     let dir = rhyme();

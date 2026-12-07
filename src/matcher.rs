@@ -11,6 +11,12 @@ pub struct Options {
     pub ignore_case: bool,
     /// Take the pattern as plain text, in place of a regex.
     pub fixed_strings: bool,
+    /// Match only where what matches is a whole word: where no word
+    /// character comes right before it, and none right after it.
+    pub word_regexp: bool,
+    /// Match only where what matches is the whole line. `word_regexp` then
+    /// has nothing to add.
+    pub line_regexp: bool,
 }
 
 /// Tells whether a line matches what was asked for on the command line, and
@@ -301,16 +307,31 @@ struct Mistake {
 pub fn build(arguments: &[&[u8]], options: &Options) -> Result<Matcher, Error> {
     let mut regexes = Vec::with_capacity(arguments.len());
     let mut sources = Vec::with_capacity(arguments.len());
+    // What each pattern is put between before it is built, if anything.
+    let around = match (options.line_regexp, options.word_regexp) {
+        (true, _) => Some(WHOLE_LINE),
+        (false, true) => Some(WHOLE_WORD),
+        (false, false) => None,
+    };
+    // The patterns as they were written, where that is not what they were
+    // built from.
+    let mut written = Vec::new();
     for (argument_index, argument) in arguments.iter().enumerate() {
         let patterns: Vec<&[u8]> = argument.split(|&byte| byte == b'\n').collect();
         for (line_index, pattern) in patterns.iter().enumerate() {
-            let (regex, source) = build_one(pattern, options).map_err(|mistake| Error {
+            let mistaken = |mistake: Mistake| Error {
                 pattern: String::from_utf8_lossy(pattern).into_owned(),
                 argument: (arguments.len() > 1).then_some(argument_index + 1),
                 line: (patterns.len() > 1).then_some(line_index + 1),
                 place: mistake.place,
                 reason: mistake.reason,
-            })?;
+            };
+            let (mut regex, mut source) = build_one(pattern, options).map_err(mistaken)?;
+            if let Some(around) = around {
+                let (whole_regex, whole) = build_whole(&source, around, options).map_err(mistaken)?;
+                regex = whole_regex;
+                written.push(std::mem::replace(&mut source, Cow::Owned(whole)));
+            }
             regexes.push(regex);
             sources.push(source);
         }
@@ -320,7 +341,8 @@ pub fn build(arguments: &[&[u8]], options: &Options) -> Result<Matcher, Error> {
     } else {
         (None, None)
     };
-    let in_blocks = build_for_blocks(&regexes, &sources, joined.as_ref(), options);
+    let written = if around.is_some() { &written } else { &sources };
+    let in_blocks = build_for_blocks(&regexes, &sources, written, joined.as_ref(), options);
     Ok(Matcher { regexes, joined, set, in_blocks })
 }
 
@@ -385,25 +407,76 @@ fn build_one<'p>(pattern: &'p [u8], options: &Options) -> Result<(Regex, Cow<'p,
     Ok((regex, pattern))
 }
 
+/// Builds the regex that matches where the regex `source` matches with
+/// `before` holding where the match starts and `after` where it ends, as
+/// they do for a whole word or a whole line. The text it was built from
+/// comes with it. `source` is a regex that can be built.
+fn build_whole(
+    source: &str,
+    (before, after): (&str, &str),
+    options: &Options,
+) -> Result<(Regex, String), Mistake> {
+    let build = |source: &str| {
+        // In its group the pattern keeps its flags and its `|` to itself.
+        let whole = format!("{before}(?:{source}){after}");
+        let regex = RegexBuilder::new(&whole).case_insensitive(options.ignore_case).build();
+        regex.map(|regex| (regex, whole))
+    };
+    build(source)
+        .or_else(|err| match err {
+            // The `)` was not read as the end of the group. That is so
+            // after a comment, which a pattern can end in after setting
+            // the flag `x`. A comment ends at a newline, and where there is
+            // a comment a newline stands for nothing.
+            regex::Error::Syntax(_) => build(&format!("{source}\n")),
+            err => Err(err),
+        })
+        .map_err(|err| mistake(source, &err))
+}
+
+/// What holds on either side of a whole word: no word character comes
+/// right before, and none right after.
+///
+/// `\b{start-half}` is the first of the two, but for one thing: it holds
+/// nowhere after a byte that is not valid UTF-8. Such a byte is no word
+/// character, and `\b{start}`, the start of a word, holds after one. That
+/// leaves out a match that comes after such a byte and starts with
+/// something that is not a word character itself. The end is the same the
+/// other way round.
+///
+/// `\b` would not do. It asks for a word character on one of its sides, so
+/// `\b@home\b` matches in `me@home` and not in `at @home`, where grep has
+/// it the other way round.
+const WHOLE_WORD: (&str, &str) =
+    (r"(?:\b{start-half}|\b{start})", r"(?:\b{end-half}|\b{end})");
+
+/// What holds on either side of a whole line.
+const WHOLE_LINE: (&str, &str) = ("^", "$");
+
 /// Builds what looks for all the patterns in a block of lines, if they
 /// allow it. `regexes` are the patterns as they were built, `sources` the
-/// text each was built from, and `joined` the one regex for all of them if
-/// there is one.
+/// text each was built from, `written` each as it was written, and `joined`
+/// the one regex for all of them if there is one.
 fn build_for_blocks(
     regexes: &[Regex],
     sources: &[Cow<str>],
+    written: &[Cow<str>],
     joined: Option<&Regex>,
     options: &Options,
 ) -> Option<InBlocks> {
-    // Plain text has no anchors, and no character in it stands for anything
-    // but itself.
-    let marks = if options.fixed_strings {
-        Marks::default()
-    } else {
-        let mut marks = Marks::default();
-        sources.iter().for_each(|source| marks.read(source));
-        marks
-    };
+    let mut marks = Marks::default();
+    if options.line_regexp {
+        // Each pattern is between a `^` and a `$`, which is what bears on
+        // a block. Plain text is read here too: it is written as a regex,
+        // with a backslash before what would not stand for itself.
+        written.iter().for_each(|source| marks.read(&format!("^{source}$")));
+    } else if !options.fixed_strings {
+        // Plain text has no anchors, and no character in it stands for
+        // anything but itself.
+        written.iter().for_each(|source| marks.read(source));
+    }
+    // The ends of a whole word are kin of `\b`.
+    marks.word_boundary |= options.word_regexp && !options.line_regexp;
     if marks.input_anchor || (marks.line_anchor && marks.own_flags) || marks.bare_anchor {
         return None;
     }
@@ -683,6 +756,26 @@ mod tests {
         Options {
             ignore_case,
             fixed_strings,
+            word_regexp: false,
+            line_regexp: false,
+        }
+    }
+
+    const fn whole_words(ignore_case: bool, fixed_strings: bool) -> Options {
+        Options {
+            ignore_case,
+            fixed_strings,
+            word_regexp: true,
+            line_regexp: false,
+        }
+    }
+
+    const fn whole_lines(ignore_case: bool, fixed_strings: bool) -> Options {
+        Options {
+            ignore_case,
+            fixed_strings,
+            word_regexp: false,
+            line_regexp: true,
         }
     }
 
@@ -2313,5 +2406,494 @@ mod tests {
         // Without a word boundary the whole block is searched.
         assert_eq!(clear(&["x"], block), block.len());
         assert_eq!(clear(&[r"\\bx"], block), block.len());
+    }
+
+    #[test]
+    fn whole_word_matches_only_with_no_word_character_on_either_side() {
+        // (pattern, line, whether it matches)
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("foo", b"foo", true),
+            ("foo", b"a foo b", true),
+            ("foo", b"foobar", false),
+            ("foo", b"barfoo", false),
+            // A letter, a digit and an underscore are word characters, of
+            // any script. Nothing else is.
+            ("foo", b"foo1", false),
+            ("foo", b"1foo", false),
+            ("foo", b"foo_bar", false),
+            ("foo", b"foo-bar", true),
+            ("foo", b"foo.bar", true),
+            ("foo", b"(foo)", true),
+            ("foo", b"\tfoo\r", true),
+            ("foo", "foo\u{e9}".as_bytes(), false),
+            ("foo", "\u{43b}foo".as_bytes(), false),
+            ("caf\u{e9}", "un caf\u{e9}, deux caf\u{e9}s".as_bytes(), true),
+            ("caf\u{e9}", "deux caf\u{e9}s".as_bytes(), false),
+            ("caf", "un caf\u{e9}".as_bytes(), false),
+            // A byte that is not valid UTF-8 is no character at all.
+            ("foo", b"foo\xff", true),
+            ("foo", b"\xe9foo", true),
+            ("foo", b"Foo", false),
+            // A match further on will do where the first one will not.
+            ("foo", b"foobar foo", true),
+            ("aa", b"aaa aa", true),
+            ("aa", b"aaa aaaa", false),
+            // So will another match at the same place.
+            ("foo.*", b"foobar baz", true),
+            ("fo+", b"fooo", true),
+            ("fo+", b"foox", false),
+            ("foo|foobar", b"foobar", true),
+            ("f.*o", b"foo bar", true),
+            // The `|` of the pattern is inside the word.
+            ("foo|bar", b"foobar", false),
+            ("foo|bar", b"foo-bar", true),
+            ("foo|bar", b"xfoo bar", true),
+            ("foo|bar", b"xfoo barx", false),
+            // Where the match starts or ends with something that is not a
+            // word character, that is the character the other side counts
+            // for. `\b` has this the other way round.
+            ("@home", b"at @home", true),
+            ("@home", b"@home", true),
+            ("@home", b"me@home", false),
+            ("foo ", b"foo bar", false),
+            ("foo ", b"foo  bar", true),
+            (r"\(foo\)", b"x(foo)x", false),
+            (r"\(foo\)", b"x (foo) x", true),
+            // Anchors and word boundaries in the pattern still hold.
+            ("^foo", b"foo bar", true),
+            ("^foo", b"bar foo", false),
+            ("^foo", b"foobar", false),
+            ("foo$", b"bar foo", true),
+            ("foo$", b"barfoo", false),
+            ("^foo$", b"foo", true),
+            (r"\bfoo\b", b"a foo b", true),
+            (r"foo\B", b"foobar", false),
+            // Flags set in the pattern stay in it.
+            ("(?i)FOO", b"a foo b", true),
+            ("(?i)FOO", b"a foox b", false),
+            ("(?x) f o o", b"a foo b", true),
+            ("(?x) f o o", b"a foox b", false),
+            // An empty match is a whole word where it stands between two
+            // characters that are not word characters, or at an end.
+            ("", b"", true),
+            ("", b"foo", false),
+            ("", b"a b", false),
+            ("", b"a  b", true),
+            ("", b"(a)", true),
+            ("x*", b"a b", false),
+            ("x*", b"a, b", true),
+            ("x*", b"a x b", true),
+        ];
+        for &(pattern, line, expected) in cases {
+            let matcher = build(&[pattern.as_bytes()], &whole_words(false, false)).unwrap();
+            assert_eq!(matcher.is_match(line), expected, "{pattern:?} on {}", line.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn whole_word_goes_by_the_other_flags() {
+        // (pattern, ignore_case, fixed_strings, line, whether it matches)
+        let cases: &[(&str, bool, bool, &[u8], bool)] = &[
+            ("FOO", true, false, b"a foo b", true),
+            ("FOO", true, false, b"a foox b", false),
+            ("FOO", false, false, b"a foo b", false),
+            // Plain text, where a dot is a dot.
+            ("a.b", false, true, b"x a.b x", true),
+            ("a.b", false, true, b"x axb x", false),
+            ("a.b", false, true, b"xa.b", false),
+            ("a.b", false, true, b"a.bx", false),
+            ("foo(", false, true, b"foo()", true),
+            ("foo(", false, true, b"foo(x)", false),
+            ("foo|bar", false, true, b"x foo|bar x", true),
+            ("foo|bar", false, true, b"foo", false),
+            ("A.B", true, true, b"x a.b x", true),
+            ("", false, true, b"a  b", true),
+            ("", false, true, b"a b", false),
+        ];
+        for &(pattern, ignore_case, fixed_strings, line, expected) in cases {
+            let options = whole_words(ignore_case, fixed_strings);
+            let matcher = build(&[pattern.as_bytes()], &options).unwrap();
+            assert_eq!(matcher.is_match(line), expected, "{pattern:?} on {}", line.escape_ascii());
+        }
+        // Plain text that is not valid UTF-8.
+        let matcher = build(&[b"caf\xe9"], &whole_words(false, true)).unwrap();
+        assert!(matcher.is_match(b"un caf\xe9 noir"));
+        assert!(!matcher.is_match(b"un caf\xe9s"));
+    }
+
+    #[test]
+    fn whole_word_holds_for_each_of_several_patterns() {
+        let lines: &[(&[u8], bool)] = &[
+            (b"ab", true),
+            (b"abc", true),
+            (b"abcd", false),
+            (b"x abc, y", true),
+            (b"xab abcx", false),
+            (b"dog", false),
+            (b"hot-dog", true),
+        ];
+        // As lines of one argument, as several arguments, and enough of
+        // them for the set to be asked.
+        let few: &[&[u8]] = &[b"ab\nabc", b"^hot-dog$"];
+        let many: &[&[u8]] = &[b"ab", b"abc", b"hot-dog", b"1", b"2", b"3", b"4", b"5", b"6"];
+        for arguments in [few, many] {
+            let matcher = build(arguments, &whole_words(false, false)).unwrap();
+            assert!(matcher.joined.is_some() && matcher.set.is_some());
+            let ways = [
+                matcher.clone(),
+                matcher.clone().without_joined(),
+                matcher.clone().pattern_by_pattern(),
+                matcher.line_by_line(),
+            ];
+            for matcher in &ways {
+                for &(line, expected) in lines {
+                    assert_eq!(matcher.is_match(line), expected, "{}", line.escape_ascii());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parts_of_a_line_are_whole_words_too() {
+        let whole = whole_words(false, false);
+        assert_eq!(parts(&["foo"], &whole, b"foo foobar foo, xfoo"), [&b"foo"[..], b"foo"]);
+        assert_eq!(parts(&["fo+"], &whole, b"foo fooo foox"), [&b"foo"[..], b"fooo"]);
+        assert_eq!(parts(&["foo.*"], &whole, b"xfoo foo bar"), [&b"foo bar"[..]]);
+        assert_eq!(parts(&["a*."], &whole, b"a-.a-b"), [&b"a-"[..], b"a", b"b"]);
+        assert_eq!(parts(&["ab", "abc"], &whole, b"abc ab abcd"), [&b"abc"[..], b"ab"]);
+        assert_eq!(parts(&[""], &whole, b"a  b"), [&b""[..]; 0]);
+        let plain = whole_words(false, true);
+        assert_eq!(parts(&["a.b"], &plain, b"a.b axb xa.b a.b"), [&b"a.b"[..], b"a.b"]);
+    }
+
+    // The `)` that closes the group a pattern is put in would be part of
+    // the comment.
+    #[test]
+    fn whole_word_takes_a_pattern_that_ends_in_a_comment() {
+        let lines: &[(&[u8], bool)] = &[(b"a foo b", true), (b"a foox b", false), (b"#", false)];
+        let alone: &[&[u8]] = &[b"(?x) foo # a word"];
+        let among_others: &[&[u8]] = &[b"zzz", b"(?x) foo # a word", b"yyy"];
+        for arguments in [alone, among_others] {
+            let matcher = build(arguments, &whole_words(false, false)).unwrap();
+            for &(line, expected) in lines {
+                assert_eq!(matcher.is_match(line), expected, "{}", line.escape_ascii());
+            }
+        }
+        // A `#` that starts no comment is a character of the pattern.
+        let matcher = build(&[b"foo #1"], &whole_words(false, false)).unwrap();
+        assert!(matcher.is_match(b"a foo #1 b"));
+        assert!(!matcher.is_match(b"a foo b"));
+    }
+
+    #[test]
+    fn invalid_pattern_is_named_the_same_with_whole_words() {
+        for arguments in [&[&b"fo(o"[..]][..], &[b"foo", b"a\nfo(o"]] {
+            let plain = build(arguments, &options(false, false)).unwrap_err();
+            let whole = build(arguments, &whole_words(false, false)).unwrap_err();
+            assert_eq!(whole, plain);
+            assert_eq!(whole.place, Some(Place::Characters(3, 3)));
+        }
+    }
+
+    #[test]
+    fn no_line_that_matches_a_whole_word_is_among_the_lines_called_clear() {
+        // (patterns, whether they are plain text)
+        let cases: &[(&[&str], bool)] = &[
+            (&["ab"], false),
+            (&["a"], false),
+            (&["b+"], false),
+            (&["a b"], false),
+            (&["ab", "ba"], false),
+            (&["^aba"], false),
+            (&["^aba", "aba$", "bab"], false),
+            (&["^aba$"], false),
+            (&["a.*b"], false),
+            (&[r"a\s+b"], false),
+            (&["(?s)a.*b"], false),
+            (&[r"\bab"], false),
+            (&["ab", "a b"], true),
+            (&["^", "a"], true),
+        ];
+        let text = sample(5, &[b"a", b"b", b" "]);
+        let mixed: &[&[u8]] = &[b"a", b"b", b" ", b"\r", "\u{e9}".as_bytes(), b"-", b"^"];
+        let mixed = sample(6, mixed);
+        for &(patterns, fixed_strings) in cases {
+            for ignore_case in [false, true] {
+                let bytes: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+                let matcher = build(&bytes, &whole_words(ignore_case, fixed_strings)).unwrap();
+                assert!(matcher.searches_blocks(), "patterns {patterns:?}");
+                for input in [&text, &mixed] {
+                    assert_eq!(
+                        lines_that_match_after_passing_over(&matcher, input),
+                        lines_that_match(&matcher, input),
+                        "patterns {patterns:?}, ignore_case {ignore_case}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The ends of a whole word are slow in text outside ASCII as `\b` is.
+    #[test]
+    fn block_is_cut_off_before_a_line_outside_ascii_for_whole_words() {
+        let block = "a\nb\nd\u{e9}j\u{e0}\nc\n".as_bytes();
+        for fixed_strings in [false, true] {
+            let whole = whole_words(false, fixed_strings);
+            let matcher = build(&[b"x"], &whole).unwrap();
+            assert_eq!(matcher.lines_without_match(block), b"a\nb\n".len());
+            let matcher = build(&[b"b"], &whole).unwrap();
+            assert_eq!(matcher.lines_without_match(block), b"a\n".len());
+            let matcher = build(&[b"x"], &options(false, fixed_strings)).unwrap();
+            assert_eq!(matcher.lines_without_match(block), block.len());
+        }
+    }
+
+    // A pattern with an anchor and no text keeps a search out of blocks with
+    // whole words as without.
+    #[test]
+    fn whole_word_leaves_which_patterns_are_searched_for_in_blocks_as_it_is() {
+        let cases = [("foo", true), ("^foo", true), ("^$", false), (r"\Afoo", false)];
+        for (pattern, expected) in cases {
+            let matcher = build(&[pattern.as_bytes()], &whole_words(false, false)).unwrap();
+            assert_eq!(matcher.searches_blocks(), expected, "pattern {pattern:?}");
+        }
+    }
+
+    #[test]
+    fn whole_line_matches_only_when_the_pattern_matches_all_of_the_line() {
+        // (pattern, line, whether it matches)
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("foo", b"foo", true),
+            ("foo", b"foobar", false),
+            ("foo", b"barfoo", false),
+            ("foo", b"foo foo", false),
+            ("foo", b" foo", false),
+            ("foo", b"foo ", false),
+            ("foo", b"Foo", false),
+            ("foo", b"", false),
+            // A `\r` before the `\n` is part of the line.
+            ("foo", b"foo\r", false),
+            ("foo.", b"foo\r", true),
+            // The pattern with nothing in it matches the line with nothing
+            // in it.
+            ("", b"", true),
+            ("", b"a", false),
+            ("a*", b"", true),
+            ("a*", b"aaa", true),
+            ("a*", b"aab", false),
+            (".*", b"anything at all", true),
+            // Any way the pattern can match will do, not only the first.
+            ("a|ab", b"ab", true),
+            ("ab|a", b"ab", true),
+            ("fo+?", b"fooo", true),
+            // The `|` of the pattern is inside the line.
+            ("foo|bar", b"foo", true),
+            ("foo|bar", b"bar", true),
+            ("foo|bar", b"foobar", false),
+            ("foo|bar", b"foo bar", false),
+            ("a.b", b"axb", true),
+            ("a.b", b"axbx", false),
+            // Anchors and flags in the pattern still hold.
+            ("^foo$", b"foo", true),
+            ("^foo", b"foo bar", false),
+            (r"\bfoo\b", b"foo", true),
+            (r"foo\B", b"foo", false),
+            ("(?i)FOO", b"foo", true),
+            ("(?i)FOO", b"foox", false),
+            ("(?x) f o o", b"foo", true),
+            ("(?m)foo", b"foo", true),
+            ("(?m)foo", b"foox", false),
+            // A character outside ASCII is one character, and a byte that
+            // is not valid UTF-8 is none.
+            ("caf.", "caf\u{e9}".as_bytes(), true),
+            ("a.b", b"a\xffb", false),
+            ("a(?-u:.)b", b"a\xffb", true),
+        ];
+        for &(pattern, line, expected) in cases {
+            let matcher = build(&[pattern.as_bytes()], &whole_lines(false, false)).unwrap();
+            assert_eq!(matcher.is_match(line), expected, "{pattern:?} on {}", line.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn whole_line_goes_by_the_other_flags() {
+        // (pattern, ignore_case, fixed_strings, line, whether it matches)
+        let cases: &[(&str, bool, bool, &[u8], bool)] = &[
+            ("FOO", true, false, b"foo", true),
+            ("FOO", true, false, b"foox", false),
+            ("FOO", false, false, b"foo", false),
+            // Plain text, where a dot is a dot.
+            ("a.b", false, true, b"a.b", true),
+            ("a.b", false, true, b"axb", false),
+            ("a.b", false, true, b"a.b ", false),
+            ("foo|bar", false, true, b"foo|bar", true),
+            ("foo|bar", false, true, b"foo", false),
+            ("^foo$", false, true, b"^foo$", true),
+            ("^foo$", false, true, b"foo", false),
+            ("A.B", true, true, b"a.b", true),
+            ("", false, true, b"", true),
+            ("", false, true, b" ", false),
+        ];
+        for &(pattern, ignore_case, fixed_strings, line, expected) in cases {
+            let options = whole_lines(ignore_case, fixed_strings);
+            let matcher = build(&[pattern.as_bytes()], &options).unwrap();
+            assert_eq!(matcher.is_match(line), expected, "{pattern:?} on {}", line.escape_ascii());
+        }
+        // Plain text that is not valid UTF-8.
+        let matcher = build(&[b"caf\xe9"], &whole_lines(false, true)).unwrap();
+        assert!(matcher.is_match(b"caf\xe9"));
+        assert!(!matcher.is_match(b"caf\xe9s"));
+    }
+
+    // A whole line has nothing on either side of it for a whole word to go
+    // by.
+    #[test]
+    fn whole_word_adds_nothing_to_whole_line() {
+        let both = Options { word_regexp: true, ..whole_lines(false, false) };
+        // (pattern, line)
+        let cases: &[(&str, &[u8])] = &[
+            ("foo", b"foo"),
+            ("foo", b"foo bar"),
+            ("foo bar", b"foo bar"),
+            ("@home", b"@home"),
+            (r"\(foo\)", b"(foo)"),
+            ("fo", b"foo"),
+            ("", b""),
+            ("", b"a  b"),
+            ("x*", b", "),
+        ];
+        for &(pattern, line) in cases {
+            let with_both = build(&[pattern.as_bytes()], &both).unwrap();
+            let line_alone = build(&[pattern.as_bytes()], &whole_lines(false, false)).unwrap();
+            assert_eq!(
+                with_both.is_match(line),
+                line_alone.is_match(line),
+                "{pattern:?} on {}",
+                line.escape_ascii()
+            );
+        }
+        // A block is not cut off for it either.
+        let block = "a\nd\u{e9}j\u{e0}\nc\n".as_bytes();
+        let matcher = build(&[b"xyz"], &both).unwrap();
+        assert_eq!(matcher.lines_without_match(block), block.len());
+    }
+
+    #[test]
+    fn whole_line_holds_for_each_of_several_patterns() {
+        let lines: &[(&[u8], bool)] = &[
+            (b"ab", true),
+            (b"abc", true),
+            (b"abcd", false),
+            (b"ab abc", false),
+            (b"hot-dog", true),
+            (b"a hot-dog", false),
+            (b"", false),
+        ];
+        // As lines of one argument, as several arguments, and enough of
+        // them for the set to be asked.
+        let few: &[&[u8]] = &[b"ab\nabc", b"hot-dog"];
+        let many: &[&[u8]] = &[b"ab", b"abc", b"hot-dog", b"1", b"2", b"3", b"4", b"5", b"6"];
+        for arguments in [few, many] {
+            let matcher = build(arguments, &whole_lines(false, false)).unwrap();
+            assert!(matcher.joined.is_some() && matcher.set.is_some());
+            let ways = [
+                matcher.clone(),
+                matcher.clone().without_joined(),
+                matcher.clone().pattern_by_pattern(),
+                matcher.line_by_line(),
+            ];
+            for matcher in &ways {
+                for &(line, expected) in lines {
+                    assert_eq!(matcher.is_match(line), expected, "{}", line.escape_ascii());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn part_of_a_whole_line_is_the_line() {
+        let whole = whole_lines(false, false);
+        assert_eq!(parts(&["foo.*"], &whole, b"foo bar foo"), [&b"foo bar foo"[..]]);
+        assert_eq!(parts(&["foo"], &whole, b"foo bar foo"), [&b""[..]; 0]);
+        assert_eq!(parts(&["a|ab"], &whole, b"ab"), [&b"ab"[..]]);
+        assert_eq!(parts(&["ab", "abc"], &whole, b"abc"), [&b"abc"[..]]);
+        // A line with nothing in it matches, and has no part.
+        assert_eq!(parts(&[""], &whole, b""), [&b""[..]; 0]);
+        let plain = whole_lines(false, true);
+        assert_eq!(parts(&["a.b"], &plain, b"a.b"), [&b"a.b"[..]]);
+        assert_eq!(parts(&["a.b"], &plain, b"a.b a.b"), [&b""[..]; 0]);
+    }
+
+    #[test]
+    fn whole_line_takes_a_pattern_that_ends_in_a_comment() {
+        let lines: &[(&[u8], bool)] = &[(b"foo", true), (b"foo #", false), (b"a foo", false)];
+        let alone: &[&[u8]] = &[b"(?x) foo # a line"];
+        let among_others: &[&[u8]] = &[b"zzz", b"(?x) foo # a line", b"yyy"];
+        for arguments in [alone, among_others] {
+            let matcher = build(arguments, &whole_lines(false, false)).unwrap();
+            for &(line, expected) in lines {
+                assert_eq!(matcher.is_match(line), expected, "{}", line.escape_ascii());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_pattern_is_named_the_same_with_whole_lines() {
+        for arguments in [&[&b"fo(o"[..]][..], &[b"foo", b"a\nfo(o"]] {
+            let plain = build(arguments, &options(false, false)).unwrap_err();
+            let whole = build(arguments, &whole_lines(false, false)).unwrap_err();
+            assert_eq!(whole, plain);
+            assert_eq!(whole.place, Some(Place::Characters(3, 3)));
+        }
+    }
+
+    // A pattern that has to match a whole line is one between `^` and `$`:
+    // it is searched for in blocks where it has text to look for.
+    #[test]
+    fn no_line_that_matches_whole_is_among_the_lines_called_clear() {
+        // (patterns, whether they are plain text, whether a block is
+        // searched for them)
+        let cases: &[(&[&str], bool, bool)] = &[
+            (&["aba"], false, true),
+            (&["ab a"], false, true),
+            (&["aba", "bab"], false, true),
+            (&["^aba$"], false, true),
+            (&[r"aba\s*b"], false, true),
+            (&["[^a]+aba"], false, true),
+            (&["(?s)aba.*"], false, true),
+            (&["b.*aba"], false, true),
+            (&["aba"], true, true),
+            (&["ab a", "b^b"], true, true),
+            // No text of three characters that every match holds.
+            (&["ab"], false, false),
+            (&[""], false, false),
+            (&["a*"], false, false),
+            (&["aba|bab"], false, false),
+            (&["aba", "b"], false, false),
+            (&["ab"], true, false),
+            // What tells the end of the input from the end of a line.
+            (&[r"aba\z"], false, false),
+            (&["(?-m)aba"], false, false),
+        ];
+        let text = sample(7, &[b"a", b"b", b" "]);
+        let mixed: &[&[u8]] = &[b"a", b"b", b" ", b"\r", "\u{e9}".as_bytes(), b"^"];
+        let mixed = sample(8, mixed);
+        for &(patterns, fixed_strings, searched) in cases {
+            for ignore_case in [false, true] {
+                let bytes: Vec<&[u8]> = patterns.iter().map(|pattern| pattern.as_bytes()).collect();
+                let matcher = build(&bytes, &whole_lines(ignore_case, fixed_strings)).unwrap();
+                assert_eq!(matcher.searches_blocks(), searched, "patterns {patterns:?}");
+                for input in [&text, &mixed] {
+                    assert_eq!(
+                        lines_that_match_after_passing_over(&matcher, input),
+                        lines_that_match(&matcher, input),
+                        "patterns {patterns:?}, ignore_case {ignore_case}"
+                    );
+                }
+            }
+        }
+        // Some lines of the text do match, or the test would say little.
+        let matcher = build(&[b"aba"], &whole_lines(false, false)).unwrap();
+        assert!(!lines_that_match(&matcher, &text).is_empty());
     }
 }

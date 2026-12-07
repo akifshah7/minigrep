@@ -473,6 +473,28 @@ mod tests {
         let options = matcher::Options {
             ignore_case: false,
             fixed_strings: false,
+            word_regexp: false,
+            line_regexp: false,
+        };
+        matcher::build(&[pattern.as_bytes()], &options).unwrap()
+    }
+
+    fn matching_whole_words(pattern: &str) -> Matcher {
+        let options = matcher::Options {
+            ignore_case: false,
+            fixed_strings: false,
+            word_regexp: true,
+            line_regexp: false,
+        };
+        matcher::build(&[pattern.as_bytes()], &options).unwrap()
+    }
+
+    fn matching_whole_lines(pattern: &str) -> Matcher {
+        let options = matcher::Options {
+            ignore_case: false,
+            fixed_strings: false,
+            word_regexp: false,
+            line_regexp: true,
         };
         matcher::build(&[pattern.as_bytes()], &options).unwrap()
     }
@@ -1739,6 +1761,14 @@ mod tests {
             "^ab [ab]+",
             "^[ab]+ ab\nzzz",
         ];
+        // Some of them again as whole words.
+        let whole_words = ["ab", "b", "", "^ab ", "a b\nba", "^[ab]+ ab"];
+        let plain = patterns.iter().map(|&pattern| (pattern, matching(pattern)));
+        let whole = whole_words.iter().map(|&pattern| (pattern, matching_whole_words(pattern)));
+        // And some as whole lines.
+        let whole_lines = ["aba", "ab a", "a b\nbab", "[ab]+ ab"];
+        let line = whole_lines.iter().map(|&pattern| (pattern, matching_whole_lines(pattern)));
+        let matchers: Vec<(&str, Matcher)> = plain.chain(whole).chain(line).collect();
         let mut all = Vec::new();
         for (before, after) in [(0, 0), (2, 0), (0, 2), (1, 3)] {
             all.push(lines(before, after));
@@ -1759,10 +1789,9 @@ mod tests {
         turns_binary[300] = 0;
         let inputs = [&text, &without_last_newline, &turns_binary];
 
-        for pattern in patterns {
-            let in_blocks = matching(pattern);
+        for (pattern, in_blocks) in matchers {
             assert!(in_blocks.searches_blocks(), "pattern {pattern:?}");
-            let line_by_line = matching(pattern).line_by_line();
+            let line_by_line = in_blocks.clone().line_by_line();
             for (number, options) in all.iter().enumerate() {
                 for input in inputs {
                     for chunk in [3, 64, 4096] {

@@ -544,23 +544,441 @@ fn include_and_exclude_go_by_case() {
         .stderr("");
 }
 
-// Ignore rules play no part: what git would not track is searched.
+// Every place the rules are read in, and none of them counts.
 #[test]
-fn r_searches_git_ignored_files() {
+fn no_ignore_makes_r_search_what_the_rules_leave_out() {
     let dir = dir();
     write_tree(
         dir.path(),
         &[
             ("tree/.gitignore", "ignored.txt\nbuild/\n"),
-            ("tree/ignored.txt", "ignored fish\n"),
+            ("tree/.ignore", "unwanted.txt\n"),
+            ("tree/.git/info/exclude", "excluded.txt\n"),
+            ("home/.config/git/ignore", "*.swp\n"),
+            ("tree/a.txt", "plain fish\n"),
+            ("tree/a.swp", "swap fish\n"),
             ("tree/build/out.txt", "built fish\n"),
+            ("tree/excluded.txt", "excluded fish\n"),
+            ("tree/ignored.txt", "ignored fish\n"),
+            ("tree/unwanted.txt", "unwanted fish\n"),
         ],
     );
     minigrep(&dir)
         .args(["-r", "fish", "tree"])
         .assert()
         .success()
-        .stdout("tree/build/out.txt:built fish\ntree/ignored.txt:ignored fish\n")
+        .stdout("tree/a.txt:plain fish\n")
+        .stderr("");
+    let all = "tree/a.swp:swap fish\n\
+               tree/a.txt:plain fish\n\
+               tree/build/out.txt:built fish\n\
+               tree/excluded.txt:excluded fish\n\
+               tree/ignored.txt:ignored fish\n\
+               tree/unwanted.txt:unwanted fish\n";
+    minigrep(&dir)
+        .args(["-r", "--no-ignore", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout(all)
+        .stderr("");
+    // Hidden files are another matter: the ignore files themselves, and
+    // what is in `.git`, are still left out.
+    minigrep(&dir)
+        .args(["-r", "--no-ignore", "txt", "tree"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-r", "--no-ignore", "--hidden", "-l", "txt", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/.git/info/exclude\ntree/.gitignore\ntree/.ignore\n")
+        .stderr("");
+}
+
+// Each kind of line a `.gitignore` can have: a name, which counts at every
+// depth, a folder, a path from the folder the file is in, a glob, and a `!`
+// that takes a file back in. A `.gitignore` further down adds to the rules
+// and has the last word under its folder.
+#[test]
+fn r_leaves_out_what_gitignore_files_say_to_leave_out() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            (
+                "tree/.gitignore",
+                "# build output\nignored.txt\nbuild/\n/top.txt\n*.log\n!keep.log\n",
+            ),
+            ("tree/a.txt", "plain fish\n"),
+            ("tree/ignored.txt", "ignored fish\n"),
+            ("tree/build/out.txt", "built fish\n"),
+            ("tree/build/deep/more.txt", "deep built fish\n"),
+            ("tree/top.txt", "top fish\n"),
+            ("tree/debug.log", "log fish\n"),
+            ("tree/keep.log", "kept fish\n"),
+            ("tree/sub/.gitignore", "local.txt\n!ignored.txt\n"),
+            ("tree/sub/b.txt", "sub fish\n"),
+            ("tree/sub/build/out.txt", "sub built fish\n"),
+            ("tree/sub/debug.log", "sub log fish\n"),
+            ("tree/sub/ignored.txt", "taken back fish\n"),
+            ("tree/sub/local.txt", "local fish\n"),
+            ("tree/sub/top.txt", "sub top fish\n"),
+            ("tree/z/local.txt", "other local fish\n"),
+        ],
+    );
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &[],
+            "tree/a.txt:plain fish\n\
+             tree/keep.log:kept fish\n\
+             tree/sub/b.txt:sub fish\n\
+             tree/sub/ignored.txt:taken back fish\n\
+             tree/sub/top.txt:sub top fish\n\
+             tree/z/local.txt:other local fish\n",
+        ),
+        (
+            &["-c"],
+            "tree/a.txt:1\ntree/keep.log:1\ntree/sub/b.txt:1\ntree/sub/ignored.txt:1\n\
+             tree/sub/top.txt:1\ntree/z/local.txt:1\n",
+        ),
+        (
+            &["-l"],
+            "tree/a.txt\ntree/keep.log\ntree/sub/b.txt\ntree/sub/ignored.txt\n\
+             tree/sub/top.txt\ntree/z/local.txt\n",
+        ),
+    ];
+    for (flags, expected) in cases {
+        minigrep(&dir)
+            .args(flags)
+            .args(["-r", "fish", "tree"])
+            .assert()
+            .success()
+            .stdout(expected)
+            .stderr("");
+    }
+    // Ignored files only: nothing is searched.
+    minigrep(&dir)
+        .args(["-r", "ignored fish|built|log", "tree"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("");
+}
+
+// The other places git has rules in: `info/exclude` in the `.git` folder of
+// the repository, and one file for all the repositories of a user. That is
+// `~/.config/git/ignore`, or the file `core.excludesFile` names in
+// `~/.gitconfig`.
+#[test]
+fn r_goes_by_the_exclude_files_of_git() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.git/info/exclude", "excluded.txt\n"),
+            ("home/.config/git/ignore", "*.swp\n"),
+            ("tree/a.txt", "plain fish\n"),
+            ("tree/excluded.txt", "excluded fish\n"),
+            ("tree/sub/a.swp", "swap fish\n"),
+            ("tree/sub/excluded.txt", "sub excluded fish\n"),
+            ("tree/sub/mine.txt", "my fish\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:plain fish\ntree/sub/mine.txt:my fish\n")
+        .stderr("");
+
+    write_tree(
+        dir.path(),
+        &[
+            ("home/.gitconfig", "[core]\n\texcludesFile = ~/mine\n"),
+            ("home/mine", "mine.txt\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:plain fish\ntree/sub/a.swp:swap fish\n")
+        .stderr("");
+}
+
+// A `.ignore` file is written like a `.gitignore` and counts for more: its
+// `!` takes back in what a `.gitignore` leaves out.
+#[test]
+fn r_goes_by_ignore_files_too() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "*.log\n"),
+            ("tree/.ignore", "notes.txt\n!wanted.log\n"),
+            ("tree/a.txt", "plain fish\n"),
+            ("tree/debug.log", "log fish\n"),
+            ("tree/notes.txt", "noted fish\n"),
+            ("tree/sub/notes.txt", "sub noted fish\n"),
+            ("tree/sub/wanted.log", "wanted fish\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:plain fish\ntree/sub/wanted.log:wanted fish\n")
+        .stderr("");
+}
+
+// What is asked for by name is searched, whatever the rules say of it. What
+// is found under it goes by the rules again.
+#[test]
+fn r_searches_an_ignored_path_that_is_named_on_the_command_line() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "build/\n*.log\n"),
+            ("tree/a.txt", "plain fish\n"),
+            ("tree/debug.log", "log fish\n"),
+            ("tree/build/out.txt", "built fish\n"),
+            ("tree/build/out.log", "built log fish\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "tree/build", "tree/debug.log"])
+        .assert()
+        .success()
+        .stdout("tree/build/out.txt:built fish\ntree/debug.log:log fish\n")
+        .stderr("");
+    // The working directory, when no path is given, is asked for too.
+    minigrep(&dir)
+        .current_dir(dir.path().join("tree/build"))
+        .args(["-r", "fish"])
+        .assert()
+        .success()
+        .stdout("out.txt:built fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .current_dir(dir.path().join("tree"))
+        .args(["-r", "fish"])
+        .assert()
+        .success()
+        .stdout("a.txt:plain fish\n")
+        .stderr("");
+}
+
+// The rules of a repository stop at its top: a `.gitignore` in a folder
+// above it says nothing of the files in it, as in git. A `.ignore` knows of
+// no repository and counts for all that is below it.
+#[test]
+fn r_keeps_the_rules_of_a_repository_inside_it() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.git/HEAD", "ref: refs/heads/main\n"),
+            ("tree/.gitignore", "*.txt\n"),
+            ("tree/.ignore", "*.md\n"),
+            ("tree/a.txt", "outer fish\n"),
+            ("tree/plain/b.txt", "plain fish\n"),
+            ("tree/plain/c.rs", "rusty fish\n"),
+            ("tree/inner/.git/HEAD", "ref: refs/heads/main\n"),
+            ("tree/inner/d.txt", "inner fish\n"),
+            ("tree/inner/e.md", "marked fish\n"),
+            ("tree/inner/sub/f.txt", "deep inner fish\n"),
+        ],
+    );
+    let inner = "tree/inner/d.txt:inner fish\ntree/inner/sub/f.txt:deep inner fish\n";
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout(format!("{inner}tree/plain/c.rs:rusty fish\n"))
+        .stderr("");
+    minigrep(&dir)
+        .args(["-r", "fish", "tree/inner"])
+        .assert()
+        .success()
+        .stdout(inner)
+        .stderr("");
+    // Inside the repository, the rules of the folders above the one that is
+    // searched count.
+    minigrep(&dir)
+        .args(["-r", "fish", "tree/plain"])
+        .assert()
+        .success()
+        .stdout("tree/plain/c.rs:rusty fish\n")
+        .stderr("");
+}
+
+// Each filter leaves out on its own account. A `!` in an ignore file takes
+// back what an ignore file left out, and not what is hidden.
+#[test]
+fn ignore_files_do_not_bring_back_hidden_files() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "*.txt\n!.env\n!.config/\n!shown.txt\n"),
+            ("tree/.env", "env fish\n"),
+            ("tree/.config/settings", "settings fish\n"),
+            ("tree/.config/b.txt", "hidden ignored fish\n"),
+            ("tree/a.txt", "ignored fish\n"),
+            ("tree/shown.txt", "shown fish\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/shown.txt:shown fish\n")
+        .stderr("");
+    // With `--hidden` the rules are still gone by, in a hidden folder too.
+    minigrep(&dir)
+        .args(["-r", "--hidden", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout(
+            "tree/.config/settings:settings fish\n\
+             tree/.env:env fish\n\
+             tree/shown.txt:shown fish\n",
+        )
+        .stderr("");
+}
+
+// The globs pick among the files the rules have left.
+#[test]
+fn include_and_exclude_pick_among_the_files_the_rules_have_left() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "build/\n"),
+            ("tree/a.rs", "rusty fish\n"),
+            ("tree/b.txt", "plain fish\n"),
+            ("tree/build/c.rs", "built fish\n"),
+        ],
+    );
+    minigrep(&dir)
+        .args(["-r", "fish", "--include=*.rs", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.rs:rusty fish\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-r", "fish", "--exclude=*.rs", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/b.txt:plain fish\n")
+        .stderr("");
+}
+
+#[test]
+fn ignore_rules_and_no_ignore_change_nothing_without_r() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "*.txt\n"),
+            ("tree/a.txt", "ignored fish\n"),
+        ],
+    );
+    for flags in [&[][..], &["--no-ignore"]] {
+        minigrep(&dir)
+            .args(flags)
+            .args(["fish", "tree/a.txt"])
+            .assert()
+            .success()
+            .stdout("ignored fish\n")
+            .stderr("");
+        minigrep(&dir)
+            .args(flags)
+            .args(["fish", "tree"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr("minigrep: tree: Is a directory\n");
+    }
+}
+
+// An ignored folder is not read at all, so it cannot fail to be read.
+#[test]
+#[cfg(unix)]
+fn r_does_not_read_an_ignored_folder() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "locked/\n"),
+            ("tree/a.txt", "one fish\n"),
+            ("tree/locked/b.txt", "locked fish\n"),
+        ],
+    );
+    let locked = Locked::new(dir.path().join("tree/locked"));
+    if locked.keeps_readers_out() {
+        minigrep(&dir)
+            .args(["-r", "fish", "tree"])
+            .assert()
+            .success()
+            .stdout("tree/a.txt:one fish\n")
+            .stderr("");
+    }
+}
+
+// The line is named, with the reason in the words of the `ignore` crate. It
+// is a warning: the rule on that line is not gone by, the other lines of the
+// file count, and the exit code is what it would be without the message.
+#[test]
+fn r_warns_of_a_line_of_an_ignore_file_that_cannot_be_used() {
+    let dir = dir();
+    write_tree(
+        dir.path(),
+        &[
+            ("tree/.gitignore", "a.txt\n[z-a].txt\nb.txt\n\tc[\n"),
+            ("tree/a.txt", "a fish\n"),
+            ("tree/b.txt", "b fish\n"),
+            ("tree/sub/.ignore", "[9-0]\n"),
+            ("tree/sub/c.txt", "c fish\n"),
+            ("tree/z.txt", "z fish\n"),
+        ],
+    );
+    let in_gitignore = "minigrep: tree/.gitignore: line 2: error parsing glob '[z-a].txt': \
+                        invalid range; 'z' > 'a'\n\
+                        minigrep: tree/.gitignore: line 4: error parsing glob '\\tc[': \
+                        unclosed character class; missing ']'\n";
+    let in_ignore = "minigrep: tree/sub/.ignore: line 1: error parsing glob '[9-0]': \
+                     invalid range; '9' > '0'\n";
+    minigrep(&dir)
+        .args(["-r", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/sub/c.txt:c fish\ntree/z.txt:z fish\n")
+        .stderr(format!("{in_gitignore}{in_ignore}"));
+    minigrep(&dir)
+        .args(["-r", "whale", "tree"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!("{in_gitignore}{in_ignore}"));
+    // A file that cannot be read still makes the exit code 2.
+    minigrep(&dir)
+        .args(["-r", "fish", "tree", "missing"])
+        .assert()
+        .code(2)
+        .stdout("tree/sub/c.txt:c fish\ntree/z.txt:z fish\n")
+        .stderr(format!(
+            "{in_gitignore}{in_ignore}minigrep: missing: No such file or directory\n"
+        ));
+    // With `--no-ignore` the files are not read.
+    minigrep(&dir)
+        .args(["-r", "--no-ignore", "whale", "tree"])
+        .assert()
+        .code(1)
+        .stdout("")
         .stderr("");
 }
 

@@ -6,7 +6,7 @@ use std::iter;
 use std::path::{Path, PathBuf};
 
 use ignore::types::{Types, TypesBuilder};
-use walkdir::WalkDir;
+use ignore::WalkBuilder;
 
 pub struct Options {
     /// Search under a folder given as a path, and under the working directory
@@ -14,6 +14,10 @@ pub struct Options {
     pub recursive: bool,
     /// Search the hidden files and folders found under a folder too.
     pub hidden: bool,
+    /// Leave out the files and folders found under a folder that git's
+    /// ignore rules, or a `.ignore` file, say to leave out. Without it they
+    /// are searched like any other.
+    pub ignore_rules: bool,
     /// Globs for the names of the files to search under a folder. With none,
     /// the name of a file does not keep it from being searched.
     pub include: Vec<String>,
@@ -37,6 +41,9 @@ pub enum Input {
     File { path: PathBuf, named: bool },
     /// A folder, or something in one, that could not be looked into.
     Failed { path: PathBuf, error: io::Error },
+    /// Something to say about a file that is not searched, and that is no
+    /// failure: a line of an ignore file that cannot be used.
+    Warning { path: PathBuf, reason: String },
 }
 
 /// What the paths on the command line stand for, and which of the files
@@ -44,6 +51,7 @@ pub enum Input {
 pub struct Walk {
     recursive: bool,
     hidden: bool,
+    ignore_rules: bool,
     include: Option<Globs>,
     exclude: Option<Globs>,
 }
@@ -54,6 +62,7 @@ impl Walk {
         Ok(Walk {
             recursive: options.recursive,
             hidden: options.hidden,
+            ignore_rules: options.ignore_rules,
             include: Globs::new("--include", &options.include)?,
             exclude: Globs::new("--exclude", &options.exclude)?,
         })
@@ -110,33 +119,59 @@ impl Walk {
     /// with a dot is left out, and such a folder is not read. `root` is
     /// searched whatever its name is: it was asked for by name.
     ///
+    /// Unless the ignore rules are turned off, a file or folder is left out
+    /// as well when they say so, and such a folder is not read. The rules
+    /// are those of `.gitignore` files, `.git/info/exclude` and git's global
+    /// excludes file, each where git would go by it, and of `.ignore` files.
+    /// They are looked for in `root`, the folders under it and the folders
+    /// above it. `root` is searched whatever they say of it.
+    ///
     /// The globs are tried on files only. A folder is gone into whatever its
     /// name is.
     fn files_under<'a>(&'a self, root: &Path, implied: bool) -> impl Iterator<Item = Input> + 'a {
         let root = root.to_path_buf();
-        let walker = WalkDir::new(&root).follow_links(false).sort_by_file_name();
-        let shown = move |entry: &walkdir::DirEntry| {
-            self.hidden || entry.depth() == 0 || !is_hidden(entry.file_name())
-        };
-        walker.into_iter().filter_entry(shown).filter_map(move |entry| match entry {
-            Ok(entry) if entry.file_type().is_file() && self.wants(entry.file_name()) => {
-                let path = entry.into_path();
-                let path = match path.strip_prefix(&root) {
-                    Ok(below) if implied => below.to_path_buf(),
-                    _ => path,
-                };
-                Some(Input::File { path, named: false })
+        let mut builder = WalkBuilder::new(&root);
+        let (hidden, rules) = (self.hidden, self.ignore_rules);
+        builder
+            // Every filter `ignore` has is on unless it is turned off, and
+            // one left on would leave files out without a word.
+            .standard_filters(false)
+            .parents(rules)
+            .ignore(rules)
+            .git_ignore(rules)
+            .git_exclude(rules)
+            .git_global(rules)
+            // `ignore` has a filter for hidden names, and lets a line such
+            // as `!.env` in an ignore file bring a hidden file back. Here
+            // only `--hidden` does that.
+            .filter_entry(move |entry| {
+                hidden || entry.depth() == 0 || !is_hidden(entry.file_name())
+            })
+            .follow_links(false)
+            .sort_by_file_name(Ord::cmp);
+        builder.build().flat_map(move |entry| {
+            let mut file = None;
+            let mut said = Vec::new();
+            match entry {
+                Ok(entry) => {
+                    // What is wrong with the ignore files of a folder comes
+                    // with the folder, which is read all the same.
+                    if let Some(err) = entry.error() {
+                        say(err, None, &root, &mut said);
+                    }
+                    let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
+                    if is_file && self.wants(entry.file_name()) {
+                        let path = entry.into_path();
+                        let path = match path.strip_prefix(&root) {
+                            Ok(below) if implied => below.to_path_buf(),
+                            _ => path,
+                        };
+                        file = Some(Input::File { path, named: false });
+                    }
+                }
+                Err(err) => say(&err, None, &root, &mut said),
             }
-            Ok(_) => None,
-            Err(err) => {
-                let path = err.path().unwrap_or(&root).to_path_buf();
-                // The one error of walkdir's that is not an I/O error is a
-                // loop of symlinks, and it follows none.
-                let error = err
-                    .into_io_error()
-                    .unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "cannot be walked"));
-                Some(Input::Failed { path, error })
-            }
+            file.into_iter().chain(said)
         })
     }
 
@@ -155,6 +190,48 @@ fn is_stdin(path: &Path) -> bool {
 
 fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
+}
+
+/// Adds to `said` what there is to say of an error of the walk under
+/// `root`: a failure for a folder that could not be read, and a warning for
+/// a line of an ignore file that cannot be used. One error can hold
+/// several, as it does for an ignore file with two such lines. `path` is the
+/// one the errors around `err` gave for it, if any did.
+fn say(err: &ignore::Error, path: Option<&Path>, root: &Path, said: &mut Vec<Input>) {
+    use ignore::Error;
+
+    let at = |path: Option<&Path>| path.unwrap_or(root).to_path_buf();
+    match err {
+        Error::Partial(errs) => errs.iter().for_each(|err| say(err, path, root, said)),
+        Error::WithPath { path, err } => say(err, Some(path), root, said),
+        Error::WithDepth { err, .. } => say(err, path, root, said),
+        Error::Io(error) => said.push(Input::Failed { path: at(path), error: os_error(error) }),
+        // What is left is about a line of an ignore file, and says what is
+        // wrong in its own words, as in `line 2: error parsing glob
+        // '[z-a]': invalid range; 'z' > 'a'`. The rule on that line is not
+        // gone by, and nothing is kept from being searched.
+        err => said.push(Input::Warning { path: at(path), reason: err.to_string() }),
+    }
+}
+
+/// The error of the operating system that `error` is or was made from, so
+/// that the message for a folder is the operating system's. `ignore` hands
+/// on what its walker says of a folder inside an `io::Error` of its own,
+/// worded `IO error for operation on PATH: ...`.
+fn os_error(error: &io::Error) -> io::Error {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = source {
+        let inner = err.downcast_ref::<io::Error>();
+        if let Some(code) = inner.and_then(io::Error::raw_os_error) {
+            return io::Error::from_raw_os_error(code);
+        }
+        // The error an `io::Error` was made from is not its `source()`.
+        source = match inner.and_then(io::Error::get_ref) {
+            Some(made_from) => Some(made_from),
+            None => err.source(),
+        };
+    }
+    io::Error::new(error.kind(), error.to_string())
 }
 
 /// Globs for the names of files. `ignore` has no matcher for bare globs, so
@@ -225,10 +302,116 @@ mod tests {
         let options = Options {
             recursive: true,
             hidden: false,
+            ignore_rules: false,
             include: strings(include),
             exclude: strings(exclude),
         };
         Walk::new(&options).unwrap()
+    }
+
+    /// What is said of an error of a walk under `tree`: whether it is a
+    /// failure, the path, the message, and the code of the operating system.
+    fn said(err: ignore::Error) -> Vec<(bool, String, String, Option<i32>)> {
+        let mut said = Vec::new();
+        say(&err, None, Path::new("tree"), &mut said);
+        let told = |input| match input {
+            Input::Failed { path, error } => {
+                (true, path.to_str().unwrap().to_string(), error.to_string(), error.raw_os_error())
+            }
+            Input::Warning { path, reason } => {
+                (false, path.to_str().unwrap().to_string(), reason, None)
+            }
+            _ => panic!("nothing to say"),
+        };
+        said.into_iter().map(told).collect()
+    }
+
+    fn with_path(path: &str, err: ignore::Error) -> ignore::Error {
+        ignore::Error::WithPath { path: PathBuf::from(path), err: Box::new(err) }
+    }
+
+    fn bad_line(line: u64, glob: &str, reason: &str) -> ignore::Error {
+        let err = ignore::Error::Glob { glob: Some(glob.to_string()), err: reason.to_string() };
+        ignore::Error::WithLineNumber { line, err: Box::new(err) }
+    }
+
+    /// An error that was made from another, as the walker's is from the
+    /// operating system's.
+    #[derive(Debug)]
+    struct MadeFrom(io::Error);
+
+    impl std::fmt::Display for MadeFrom {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "IO error for operation on tree/locked: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for MadeFrom {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn folder_that_cannot_be_read_fails_with_the_error_of_the_operating_system() {
+        let denied = || io::Error::from_raw_os_error(13);
+        let plain = denied().to_string();
+        let expected = [(true, "tree/locked".to_string(), plain.clone(), Some(13))];
+
+        let err = with_path("tree/locked", ignore::Error::Io(denied()));
+        assert_eq!(said(err), expected);
+
+        // As `ignore` hands it on: inside an error of its own, with a depth.
+        let wrapped = io::Error::new(io::ErrorKind::PermissionDenied, MadeFrom(denied()));
+        assert_ne!(wrapped.to_string(), plain);
+        let err = with_path("tree/locked", ignore::Error::Io(wrapped));
+        let err = ignore::Error::WithDepth { depth: 1, err: Box::new(err) };
+        assert_eq!(said(err), expected);
+    }
+
+    #[test]
+    fn error_that_is_not_of_the_operating_system_fails_in_its_own_words() {
+        let err = io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        let err = with_path("tree/.ignore", ignore::Error::Io(err));
+        let expected = "stream did not contain valid UTF-8".to_string();
+        assert_eq!(said(err), [(true, "tree/.ignore".to_string(), expected, None)]);
+    }
+
+    #[test]
+    fn error_without_a_path_is_about_the_folder_that_is_walked() {
+        let err = ignore::Error::Io(io::Error::from_raw_os_error(13));
+        assert_eq!(said(err)[0].1, "tree");
+    }
+
+    #[test]
+    fn each_line_of_an_ignore_file_that_cannot_be_used_is_a_warning_of_its_own() {
+        let lines = vec![
+            bad_line(2, "[z-a]", "invalid range; 'z' > 'a'"),
+            bad_line(4, "a[", "unclosed class"),
+        ];
+        let err = with_path("tree/.gitignore", ignore::Error::Partial(lines));
+        let other = with_path("tree/.ignore", bad_line(1, "[b-a]", "invalid range; 'b' > 'a'"));
+        let said = said(ignore::Error::Partial(vec![err, other]));
+        let expected = [
+            ("tree/.gitignore", "line 2: error parsing glob '[z-a]': invalid range; 'z' > 'a'"),
+            ("tree/.gitignore", "line 4: error parsing glob 'a[': unclosed class"),
+            ("tree/.ignore", "line 1: error parsing glob '[b-a]': invalid range; 'b' > 'a'"),
+        ];
+        let expected =
+            expected.map(|(path, reason)| (false, path.to_string(), reason.to_string(), None));
+        assert_eq!(said, expected);
+    }
+
+    // A folder that cannot be read next to an ignore file with a line that
+    // cannot be used: one is a failure and the other is not.
+    #[test]
+    fn failure_and_warning_in_one_error_are_told_apart() {
+        let folder = with_path("tree/locked", ignore::Error::Io(io::Error::from_raw_os_error(13)));
+        let line = with_path("tree/.ignore", bad_line(1, "a[", "unclosed class"));
+        let said = said(ignore::Error::Partial(vec![line, folder]));
+        let kinds: Vec<(bool, &str)> =
+            said.iter().map(|(failure, path, ..)| (*failure, path.as_str())).collect();
+        assert_eq!(kinds, [(false, "tree/.ignore"), (true, "tree/locked")]);
     }
 
     #[test]
@@ -381,6 +564,7 @@ mod tests {
         let options = Options {
             recursive: false,
             hidden: false,
+            ignore_rules: false,
             include: vec!["[a".to_string()],
             exclude: vec!["[b".to_string()],
         };

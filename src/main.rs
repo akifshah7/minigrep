@@ -129,6 +129,16 @@ fn run(args: &cli::Args) -> anyhow::Result<ExitCode> {
                     (path, found)
                 }
                 walk::Input::Failed { path, error } => (path, Err(search::Error::Read(error))),
+                walk::Input::Warning { path, reason } => {
+                    // Said in its place, like a failure, and no more than
+                    // said: the exit code is not changed by it. The reason
+                    // holds a line of an ignore file, which can hold
+                    // anything.
+                    let flushed = printer.flush();
+                    report(&format!("{}: {}", file_name(&path), one_line(&reason)));
+                    flushed?;
+                    return Ok(false);
+                }
             },
         };
         match found {
