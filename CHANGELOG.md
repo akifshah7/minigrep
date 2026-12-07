@@ -4,6 +4,151 @@ Changes to minigrep, newest first.
 
 ## Unreleased
 
+### `-e=foo`, `-A=1` and slashes at the end of a folder, checked over at the end of the day (2026-12-07)
+
+No change to the code. The work since the check before this one is the
+three entries below, each written when its change was done: `-e=foo`
+searches for `=foo`, `-A=1` and its kin are wrong usage, and `-r` prints
+slashes in a row at the end of a folder as one. This entry is the check
+at the end, and what a read through `src/` at the start of the day found.
+
+#### Checked
+
+- The whole test suite passes: 305 unit tests and 267 end-to-end tests.
+  It was run three times on four cores and once on one core, and no test
+  failed in any run. Nothing had to be fixed. The build gives no warning,
+  and the release build is made.
+- What the three entries report as done was run by hand once more:
+  `-e=fish`, `-ne=`, `-A=1`, `-m=1`, `-rj=2`, and `-r` over `tree//`,
+  `.//` and `tree//sub//`. Each did what its ticked item in
+  `FEATURES.md` says, with the exit code of `grep`. No other item could
+  be ticked.
+- 20 of the 23 open items of stages 1 to 5 in `FEATURES.md` were run
+  again, and each is still open. The three left out are standard input
+  that is also the output, which fills the disk, and the two that need a
+  terminal: an empty `NO_COLOR`, and the test of colour on a terminal.
+  Of stage 7, the ignore file that cannot be read, the line that is not
+  valid UTF-8 and `walkdir` in `Cargo.toml` were looked at again, and
+  are as their items say.
+- The open items of stage 6 were not timed again, apart from the two new
+  ones below.
+- Before the three changes, the search of blocks was held against the
+  search of lines for about 7,500 patterns made at random, with flag
+  groups, `\A`, `(?x)`, classes, several `-e`, `-i`, `-w`, `-x` and
+  `-F`: the lines selected were in each case the ones that `-v` leaves
+  out, which reads every line. And 1,500 searches made at random with
+  context flags, `-m`, `-o`, `-c` and `-v` gave the output and the exit
+  code of `grep`, byte for byte. Nothing was found. The scripts were in
+  `scratch/`, which git does not keep.
+
+#### Found and left open
+
+New items in stage 6 of `FEATURES.md`. Nothing was changed for them.
+
+- A pattern with a wildcard, a wide class or a repetition in front of
+  its text takes 3 to 9 times the time grep takes where no line matches:
+  with `-c`, 0.065 s against 0.007 s for `.zzz` on 30 MB of text, and
+  0.075 s against 0.023 s for `\w+Exception` on 33 MB of source code.
+  `zzz` alone and `[a-z]zzz` take 0.01 s. The item was written earlier
+  in the day with figures that were the best of 3. They are now the
+  best of 9, timed again for this check on files made the same way,
+  which were not kept.
+- A `|` anywhere in a pattern with `^` or `$` has every line read for
+  it: `water.oil.water$|^zzzz` takes 0.070 s where `water.oil.water$`
+  takes 0.021 s. The two as `-e` take 0.068 s, though they are not kept
+  out of blocks. It was not looked into.
+
+### `-r` prints slashes in a row at the end of a folder as one (2026-12-07)
+
+An open item of stage 4 of `FEATURES.md`.
+
+#### Fixed
+
+- `minigrep -r fish .//` printed `.//a.txt`, and `tree//` gave
+  `tree//sub/a.txt`. The slashes at the end of a folder are now one slash
+  in the paths under it, as in grep: `./a.txt` and `tree/sub/a.txt`. It
+  is so for lines, with `-c` and `-l`, and in a message about something
+  under the folder, as in `minigrep: tree/locked: Permission denied`.
+- What grep leaves as it is, is left as it is: slashes in a row anywhere
+  else, as in `tree//sub/a.txt` for `tree//sub`, and the name of the
+  folder in a message about the folder itself, as in
+  `minigrep: locked//: Permission denied`. A path that is not a folder,
+  and a folder without `-r`, are named as they were given.
+- For 28 ways to give a folder or a file, with and without `-r`, the
+  output, the messages and the exit code were those of `grep`: `tree`
+  with no, one, two and three slashes, `.//`, `tree//sub//`, `tree/.//`,
+  an absolute path, a symlink, a folder that cannot be read, one with
+  such a folder in it, a path that is not there, `-l` and `-c`.
+
+#### Changed
+
+- `walk.rs` cuts the slashes off before the folder is walked, by the
+  rule grep has: with three bytes or more, all but one of the slashes at
+  the end go. So `//` alone stays, and `///` is `/`. Those two were not
+  run against grep, which would have searched the whole disk.
+- A path that is not valid UTF-8 is cut on Unix only.
+- `DESIGN.md` says this under "Searching folders".
+- Three unit tests in `walk.rs`, one end-to-end test in
+  `tests/cli/walk.rs` and two cases in the one on a folder that cannot
+  be read. The suite is 305 unit tests and 267 end-to-end tests, and
+  passes.
+
+### `-A=1`, `-B=1`, `-C=1` and `-m=1` are wrong usage (2026-12-07)
+
+An open item of stage 3 of `FEATURES.md`.
+
+#### Fixed
+
+- A `=` right after `-A`, `-B`, `-C` or `-m` was dropped, so `-A=1` was
+  `-A 1`. It is now part of the value, as in grep, and `=1` is no
+  number: `minigrep -A=1 fish pond.txt` is wrong usage, reported as
+  `minigrep: invalid value '=1' for '--after-context <NUM>': not a number of lines; try 'minigrep --help'`
+  with exit code 2. It is the same among other short options, as in
+  `-nC=1`.
+- `-A1`, `-A 1`, `--after-context=1` and `--after-context 1` are one
+  line, as they were, and so for the other three flags. The exit codes
+  of `-A=1`, `-B=1`, `-C=1`, `-m=1`, `-nC=1`, `-cm=1`, `-A=`, `-A1`,
+  `-m1`, `--context=1` and `--max-count=1` were those of `grep`.
+
+#### Changed
+
+- `-j=2` is wrong usage too, where it was two threads. grep has no `-j`.
+  The rule is now one for every short option that takes a value: a `=`
+  right after it is part of the value. `--threads=2` is as it was.
+- In `cli.rs` the `=` is written twice after any short option with a
+  value, where the entry below did it for `-e` alone.
+- `DESIGN.md` says this under "Several patterns", and where it sets out
+  the NUM of the context flags, of `-m` and of `-j`.
+- One more unit test in `cli.rs`, and new cases in three end-to-end
+  tests, in `context.rs`, `flags.rs` and `walk.rs`. The suite is 302
+  unit tests and 266 end-to-end tests, and passes.
+
+### `-e=foo` searches for `=foo` (2026-12-07)
+
+An open item of stage 3 of `FEATURES.md`.
+
+#### Fixed
+
+- A `=` right after `-e` was dropped, so `minigrep -e=foo` searched for
+  `foo` and `minigrep -e=` for the empty pattern, which selects every
+  line. It is now the first character of the pattern, as in grep, also
+  among other short options as in `-ne=foo` and `-2e=foo`, and before a
+  pattern that is not valid UTF-8 (on Unix).
+- `-e =foo`, `-efoo=bar`, `--regexp=foo` and `--regexp==foo` search for
+  what they did: `=foo`, `foo=bar`, `foo` and `=foo`. Each of these and
+  of the ones above selected the lines `grep` selects, on one file.
+
+#### Changed
+
+- clap takes one `=` after a short option as a separator. `cli.rs` now
+  writes the `=` after `-e` twice before clap sees the arguments, in the
+  function that writes out `-NUM`, which is now named `spell_out`.
+- `-A=1`, `-B=1`, `-C=1`, `-m=1` and `-j=1` are taken as before. The open
+  item on them in `FEATURES.md` no longer points at `-e=foo`.
+- `DESIGN.md` says this under "Several patterns".
+- Three unit tests in `cli.rs` and one end-to-end test in `flags.rs`.
+  The suite is 301 unit tests and 266 end-to-end tests, and passes.
+
 ### Ignore rules, `-w` and `-x`, checked over at the end of the day (2026-12-07)
 
 No change to the code. The work since the check of stage 6 is the three

@@ -235,15 +235,16 @@ impl Args {
     }
 
     /// Parses `arguments`, the first of which is the name of the program.
-    /// This is clap's `try_parse_from` with grep's `-NUM` added, which clap
-    /// has no way to declare.
+    /// This is clap's `try_parse_from` with two things of grep's that clap
+    /// has no way to declare: `-NUM`, and a `=` right after a short option
+    /// that is part of its value.
     fn try_parse_arguments<I>(arguments: I) -> Result<Args, clap::Error>
     where
         I: IntoIterator,
         I::Item: Into<OsString>,
     {
         let arguments = arguments.into_iter().map(Into::into);
-        Args::try_parse_from(spell_out_context(arguments, &Args::command()))
+        Args::try_parse_from(spell_out(arguments, &Args::command()))
     }
 
     /// The pattern arguments, in the order given: each `-e`, or else the
@@ -358,18 +359,23 @@ impl Args {
     }
 }
 
-/// Gives the arguments with every `-NUM`, grep's short form of `-C NUM`,
-/// written as `--context=NUM`. Everything else is left as it is.
+/// Gives the arguments written so that clap reads them as grep does.
+/// Two things are written another way, and everything else is left as it
+/// is.
 ///
-/// As in grep, the digits can stand among other short options, as in `-2n`
-/// and `-n2`. Digits in a row are one number, and digits that something
-/// stands between are two, of which the last counts as with any repeated
-/// flag. A `-2` that is the value of an option, as in `-e -2`, or that
-/// comes after `--`, is left alone.
-fn spell_out_context(
-    arguments: impl Iterator<Item = OsString>,
-    command: &Command,
-) -> Vec<OsString> {
+/// Every `-NUM`, grep's short form of `-C NUM`, is written as
+/// `--context=NUM`. As in grep, the digits can stand among other short
+/// options, as in `-2n` and `-n2`. Digits in a row are one number, and
+/// digits that something stands between are two, of which the last counts
+/// as with any repeated flag. A `-2` that is the value of an option, as in
+/// `-e -2`, or that comes after `--`, is left alone.
+///
+/// A `=` right after a short option that takes a value is written twice,
+/// as in `-e==foo` for `-e=foo`. As in grep it is the first character of
+/// the value: `-e=foo` searches for `=foo`, and `-A=1` is wrong usage for
+/// `=1` being no number. clap takes one `=` after a short option as a
+/// separator and drops it.
+fn spell_out(arguments: impl Iterator<Item = OsString>, command: &Command) -> Vec<OsString> {
     // The options that take the argument after them as their value, or the
     // rest of their own. An option whose value has to follow a `=` takes
     // neither.
@@ -390,11 +396,16 @@ fn spell_out_context(
     let mut options_ended = false;
     for (index, argument) in arguments.enumerate() {
         let was_value = std::mem::take(&mut is_value);
+        let may_be_options = index > 0 && !was_value && !options_ended;
+        let argument = match value_equals(&argument, &shorts) {
+            Some(equals) if may_be_options => with_equals_at(argument, equals),
+            _ => argument,
+        };
         // An argument that is not valid UTF-8 holds a file name or a
         // pattern. It is passed on whole, also if digits come before it in
         // a group of short options.
         let text = match argument.to_str() {
-            Some(text) if index > 0 && !was_value && !options_ended => text,
+            Some(text) if may_be_options => text,
             _ => {
                 spelt_out.push(argument);
                 continue;
@@ -438,6 +449,50 @@ fn spell_out_context(
         }
     }
     spelt_out
+}
+
+/// Where the `=` is that a value starts with in `argument`, if `argument`
+/// is a group of short options with such a value: the 2 in `-e=foo`, and
+/// the 4 in `-2ne=foo`. `shorts` are the short options that take a value.
+/// What comes after the first of them in a group is its value, as the
+/// `e=1` of `-Ae=1` is.
+///
+/// A pattern can be any bytes, so the argument is looked at up to where it
+/// stops being valid UTF-8.
+fn value_equals(argument: &OsStr, shorts: &[char]) -> Option<usize> {
+    let bytes = argument.as_encoded_bytes();
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?,
+    };
+    // A long option has a second `-`, and its `=` is a separator.
+    let group = text.strip_prefix('-').filter(|group| !group.starts_with('-'))?;
+    let (at, option) = group.char_indices().find(|(_, option)| shorts.contains(option))?;
+    let value = at + option.len_utf8();
+    // The place in `argument`, which has a `-` before the group.
+    group[value..].starts_with('=').then_some(1 + value)
+}
+
+/// `argument` with one more `=` at `at`, which is where it has one.
+fn with_equals_at(argument: OsString, at: usize) -> OsString {
+    match argument.into_string() {
+        Ok(mut text) => {
+            text.insert(at, '=');
+            text.into()
+        }
+        #[cfg(unix)]
+        Err(argument) => {
+            use std::os::unix::ffi::OsStringExt;
+
+            let mut bytes = argument.into_vec();
+            bytes.insert(at, b'=');
+            OsString::from_vec(bytes)
+        }
+        // Only on Unix can an argument that is not valid UTF-8 be put
+        // together from bytes. Elsewhere it is left as it is.
+        #[cfg(not(unix))]
+        Err(argument) => argument,
+    }
 }
 
 /// The value of `-m`: a number of lines. As in grep, a number below 0 is no
@@ -706,6 +761,124 @@ mod tests {
     }
 
     #[test]
+    fn equals_sign_right_after_e_is_the_first_character_of_the_pattern() {
+        // (arguments, patterns, files)
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["-e=foo", "a.txt"], &["=foo"], &["a.txt"]),
+            (&["-e=", "a.txt"], &["="], &["a.txt"]),
+            (&["-e==foo", "a.txt"], &["==foo"], &["a.txt"]),
+            (&["-ie=foo", "a.txt"], &["=foo"], &["a.txt"]),
+            (&["-2e=foo", "a.txt"], &["=foo"], &["a.txt"]),
+            (&["-e=foo", "a.txt", "-e=bar"], &["=foo", "=bar"], &["a.txt"]),
+            // A `=` that is not right after it was part of the pattern
+            // all along.
+            (&["-e", "=foo", "a.txt"], &["=foo"], &["a.txt"]),
+            (&["-efoo=bar", "a.txt"], &["foo=bar"], &["a.txt"]),
+            // After the long option one `=` is a separator, as in grep.
+            (&["--regexp=foo", "a.txt"], &["foo"], &["a.txt"]),
+            (&["--regexp==foo", "a.txt"], &["=foo"], &["a.txt"]),
+            (&["--regexp", "=foo", "a.txt"], &["=foo"], &["a.txt"]),
+            // A value or a file that looks like `-e=foo` is left as it is.
+            (&["-e", "-e=foo", "a.txt"], &["-e=foo"], &["a.txt"]),
+            (&["-e", "foo", "--", "-e=foo"], &["foo"], &["-e=foo"]),
+        ];
+        for &(argv, patterns, files) in cases {
+            let args = Args::try_parse_arguments(["minigrep"].iter().chain(argv)).unwrap();
+            assert_eq!(args.patterns(), patterns, "{argv:?}");
+            assert_eq!(args.files(), files.iter().map(Path::new).collect::<Vec<_>>(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn equals_sign_right_after_a_short_option_is_written_twice_for_clap() {
+        // (arguments, spelt out)
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-e=foo"], &["-e==foo"]),
+            (&["-e="], &["-e=="]),
+            (&["-e==foo"], &["-e===foo"]),
+            (&["-ie=foo"], &["-ie==foo"]),
+            (&["-2ie=foo", "-3"], &["--context=2", "-ie==foo", "--context=3"]),
+            (&["-A=1", "foo"], &["-A==1", "foo"]),
+            (&["-nB=1", "foo"], &["-nB==1", "foo"]),
+            (&["-2C=1", "foo"], &["--context=2", "-C==1", "foo"]),
+            (&["-m=1", "foo"], &["-m==1", "foo"]),
+            (&["-j=2", "foo"], &["-j==2", "foo"]),
+        ];
+        for &(arguments, expected) in cases {
+            assert_eq!(spelt_out(arguments), expected, "{arguments:?}");
+        }
+        // Only where clap would drop it.
+        let left_alone: [&[&str]; 12] = [
+            &["-e", "=foo"],
+            &["-efoo=bar"],
+            &["-e", "-e=foo"],
+            &["foo", "--", "-e=foo"],
+            &["--regexp=foo"],
+            &["--regexp==foo"],
+            &["--include=*.c", "--exclude=e=x", "foo"],
+            &["--e=foo"],
+            &["--context=1", "--max-count=1", "--threads=1", "foo"],
+            &["-A", "=1", "foo"],
+            &["-A1=", "foo"],
+            // The `e` is in the value of another option.
+            &["-Ae=1", "foo"],
+        ];
+        for arguments in left_alone {
+            assert_eq!(spelt_out(arguments), arguments, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn equals_sign_right_after_e_is_kept_before_a_pattern_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bytes = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let arguments = [OsString::from("minigrep"), bytes(b"-Fe=\xff"), bytes(b"-e\xff=")];
+        let spelt_out = spell_out(arguments.iter().cloned(), &Args::command());
+        assert_eq!(spelt_out, [arguments[0].clone(), bytes(b"-Fe==\xff"), bytes(b"-e\xff=")]);
+
+        let args = Args::try_parse_arguments(arguments).unwrap();
+        assert_eq!(args.patterns(), [bytes(b"=\xff"), bytes(b"\xff=")]);
+    }
+
+    #[test]
+    fn equals_sign_right_after_a_short_option_is_no_part_of_a_number() {
+        // (arguments, flag as the message has it, value, what it is no
+        // number of)
+        let cases: &[(&[&str], &str, &str, &str)] = &[
+            (&["-A=1"], "--after-context", "=1", "lines"),
+            (&["-B=1"], "--before-context", "=1", "lines"),
+            (&["-C=1"], "--context", "=1", "lines"),
+            (&["-nC=1"], "--context", "=1", "lines"),
+            (&["-2A=1"], "--after-context", "=1", "lines"),
+            (&["-A="], "--after-context", "=", "lines"),
+            (&["-A==1"], "--after-context", "==1", "lines"),
+            (&["-m=1"], "--max-count", "=1", "lines"),
+            (&["-cm=1"], "--max-count", "=1", "lines"),
+            (&["-j=2"], "--threads", "=2", "threads"),
+        ];
+        for &(flags, flag, value, what) in cases {
+            let argv = ["minigrep"].iter().chain(flags).chain(&["foo", "a.txt"]);
+            let err = Args::try_parse_arguments(argv).unwrap_err();
+            assert!(err.use_stderr(), "{flags:?}");
+            let problem =
+                format!("invalid value '{value}' for '{flag} <NUM>': not a number of {what}");
+            assert_eq!(
+                usage_error(&err),
+                format!("{problem}; try 'minigrep --help'"),
+                "{flags:?}"
+            );
+        }
+        // After a long option the `=` is a separator, as in grep.
+        let argv = ["minigrep", "--after-context=1", "--max-count=2", "--threads=3", "foo"];
+        let args = Args::try_parse_arguments(argv).unwrap();
+        assert_eq!(args.search_options().context.after, 1);
+        assert_eq!(args.search_options().max_count, 2);
+        assert_eq!(args.threads(), Some(3));
+    }
+
+    #[test]
     fn without_e_a_pattern_that_starts_with_a_dash_goes_after_two_dashes() {
         let args = Args::try_parse_from(["minigrep", "--", "-x", "a.txt"]).unwrap();
         assert_eq!(args.patterns(), ["-x"]);
@@ -909,7 +1082,7 @@ mod tests {
     /// The arguments after `-NUM` has been spelt out in them.
     fn spelt_out(arguments: &[&str]) -> Vec<String> {
         let arguments = ["minigrep"].iter().chain(arguments).map(OsString::from);
-        let spelt_out = spell_out_context(arguments, &Args::command());
+        let spelt_out = spell_out(arguments, &Args::command());
         assert_eq!(spelt_out[0], "minigrep");
         let as_text = |argument: &OsString| argument.to_str().unwrap().to_string();
         spelt_out[1..].iter().map(as_text).collect()
@@ -1001,7 +1174,7 @@ mod tests {
             OsString::from_vec(b"-2e\xff".to_vec()),
             OsString::from_vec(b"\xff-2".to_vec()),
         ];
-        let spelt_out = spell_out_context(arguments.iter().cloned(), &Args::command());
+        let spelt_out = spell_out(arguments.iter().cloned(), &Args::command());
         let expected = [
             arguments[0].clone(),
             OsString::from("--context=2"),

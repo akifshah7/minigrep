@@ -1322,6 +1322,23 @@ fn j_that_is_not_a_number_of_threads_is_wrong_usage() {
                  not a number of threads; try 'minigrep --help'\n"
             ));
     }
+    // A `=` right after `-j` is part of the value, as after any short
+    // option.
+    minigrep(&dir)
+        .args(["-r", "-j=2", "fish", "tree"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            "minigrep: invalid value '=2' for '--threads <NUM>': \
+             not a number of threads; try 'minigrep --help'\n",
+        );
+    minigrep(&dir)
+        .args(["-r", "--threads=2", "fish", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/a.txt:one fish\n")
+        .stderr("");
     minigrep(&dir)
         .args(["-r", "fish", "tree", "-j"])
         .assert()
@@ -1395,6 +1412,67 @@ fn r_prints_each_path_as_the_folder_was_given_with_the_way_down_added() {
         .success()
         .stdout(format!("{}/sub/a.txt:one fish\n", absolute.display()))
         .stderr("");
+}
+
+#[test]
+fn r_prints_slashes_in_a_row_at_the_end_of_a_folder_as_one() {
+    let dir = dir();
+    write_tree(dir.path(), &[("tree/sub/a.txt", "one fish\n")]);
+    let cases = [
+        ("tree//", "tree/sub/a.txt:one fish\n"),
+        ("tree///", "tree/sub/a.txt:one fish\n"),
+        ("./tree//", "./tree/sub/a.txt:one fish\n"),
+        ("tree/sub//", "tree/sub/a.txt:one fish\n"),
+        (".//", "./tree/sub/a.txt:one fish\n"),
+        (".///", "./tree/sub/a.txt:one fish\n"),
+        ("tree/.//", "tree/./sub/a.txt:one fish\n"),
+        // As in grep, slashes in a row anywhere else are printed.
+        ("tree//sub", "tree//sub/a.txt:one fish\n"),
+        ("tree//sub//", "tree//sub/a.txt:one fish\n"),
+    ];
+    for (folder, expected) in cases {
+        minigrep(&dir)
+            .args(["-r", "fish", folder])
+            .assert()
+            .success()
+            .stdout(expected)
+            .stderr("");
+    }
+    // In every kind of output, and with other paths before and after.
+    minigrep(&dir)
+        .args(["-rl", "fish", "tree//"])
+        .assert()
+        .success()
+        .stdout("tree/sub/a.txt\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["-rc", "fish", "tree/sub/a.txt", "tree//", "tree"])
+        .assert()
+        .success()
+        .stdout("tree/sub/a.txt:1\ntree/sub/a.txt:1\ntree/sub/a.txt:1\n")
+        .stderr("");
+    let absolute = dir.path().join("tree");
+    minigrep(&dir)
+        .args(["-r", "fish"])
+        .arg(format!("{}//", absolute.display()))
+        .assert()
+        .success()
+        .stdout(format!("{}/sub/a.txt:one fish\n", absolute.display()))
+        .stderr("");
+    // A path that is named in a message is as it was given: without `-r`,
+    // and one that is no folder.
+    minigrep(&dir)
+        .args(["fish", "tree//"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr("minigrep: tree//: Is a directory\n");
+    minigrep(&dir)
+        .args(["-r", "fish", "none//"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr("minigrep: none//: No such file or directory\n");
 }
 
 #[test]
@@ -1595,6 +1673,20 @@ fn r_reports_a_folder_that_cannot_be_read_and_searches_the_others() {
             .code(2)
             .stdout("tree/a.txt:one fish\n")
             .stderr("minigrep: tree/locked: Permission denied\n");
+        // As in grep, slashes in a row at the end of a folder are one in
+        // the name of what is under it, and are all there in its own.
+        minigrep(&dir)
+            .args(["-r", "fish", "tree//"])
+            .assert()
+            .code(2)
+            .stdout("tree/a.txt:one fish\ntree/z.txt:last fish\n")
+            .stderr("minigrep: tree/locked: Permission denied\n");
+        minigrep(&dir)
+            .args(["-r", "fish", "tree/locked//"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr("minigrep: tree/locked//: Permission denied\n");
     }
 }
 

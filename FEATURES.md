@@ -108,11 +108,11 @@ grep has one.
       selected
 - [x] With `-e`, every argument that is not an option is a file
 - [x] `-e` takes a pattern that starts with `-`
-- [ ] `-e=foo` searches for `=foo`, as in grep. Today the `=` is taken as a
-      separator and `foo` is searched for. `-e =foo` does search for `=foo`
-- [ ] `-A=1`, `-B=1`, `-C=1` and `-m=1` are wrong usage with exit code 2, as
-      in grep, which takes `=1` as the value. Today the `=` is taken as a
-      separator, as it is for `-e=foo`, and the number is 1
+- [x] `-e=foo` searches for `=foo`, as in grep, also among other short
+      options as in `-ne=foo`. `--regexp=foo` searches for `foo`
+- [x] `-A=1`, `-B=1`, `-C=1` and `-m=1` are wrong usage with exit code 2, as
+      in grep, which takes `=1` as the value. So is `-j=1`: a `=` right
+      after any short option is part of its value
 - [x] The message for an invalid pattern says which `-e` it is in when there
       are several, as in `in the 2nd -e at character 3`
 
@@ -150,10 +150,11 @@ grep has one.
 - [x] Each line is prefixed with its file path, also when the folder holds
       one file. The path is the folder as it was given with the way down to
       the file added
-- [ ] Slashes in a row at the end of a folder are printed as one, as in
-      grep: `tree/sub/a.txt` for `tree//` and `./a.txt` for `.//`. Today
-      they are all printed, as in `tree//sub/a.txt` and `.//a.txt`. Slashes
-      in a row in the middle, as in `tree//sub`, are printed by both
+- [x] Slashes in a row at the end of a folder are printed as one, as in
+      grep: `tree/sub/a.txt` for `tree//` and `./a.txt` for `.//`. Slashes
+      in a row in the middle, as in `tree//sub`, are printed by both, and
+      so is the folder as it was given in a message about the folder
+      itself
 - [x] A file or folder that cannot be read is reported on stderr, the search
       continues, and the exit code is 2
 - [ ] With `-r` and no path, the message about a folder that cannot be read
@@ -366,6 +367,23 @@ measurement shows they help.
       as in grep. Today it takes twice as long, with `-x` and without:
       0.068 s against 0.034 s with `-c` on 30 MB. `end$` takes half the
       time grep takes. Not looked into
+- [ ] A pattern with a wildcard, a wide class or a repetition in front of
+      its text, such as `.foo`, `\w+foo` and `[a-z]+foo`, is found as fast
+      as in grep where the text is rare. Today it takes 3 to 9 times as
+      long with `-c` when no line matches: 0.065 s against 0.007 s for
+      `.zzz` and 0.067 s for `\w+zzz` on 30 MB of text, and 0.075 s
+      against 0.023 s for `\w+Exception` on 33 MB of source code. `zzz`
+      alone takes 0.01 s, and so does `[a-z]zzz`, with one character of
+      a short class in front. `\wzzz`, `\Szzz`, `[^q]zzz` and `.*zzz` are
+      slow the same way. Timed by hand, best of 9. Not looked into
+- [ ] A pattern with `^` or `$` and a `|` gains from blocks as one
+      without the `|` does. Today a `|` anywhere in such a pattern has
+      every line read for it, whatever text its branches hold: with `-c`
+      on 30 MB, `water.oil.water$|^zzzz` takes 0.070 s where
+      `water.oil.water$` takes 0.021 s, and `^(number|people).water.oil`
+      0.044 s where `^number.water.oil` takes 0.023 s. The same two
+      written as `-e water.oil.water$ -e ^zzzz` are not kept out of
+      blocks and take 0.068 s all the same. Not looked into
 - [ ] Several patterns with `-x` take no longer than in grep. Today
       three take 1.2 to 1.3 times as long: 0.032 s against 0.026 s on
       30 MB. Without `-x` they take a third of the time grep takes

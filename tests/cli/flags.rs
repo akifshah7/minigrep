@@ -729,6 +729,33 @@ fn e_takes_a_pattern_that_starts_with_a_dash() {
 }
 
 #[test]
+fn e_takes_an_equals_sign_right_after_it_as_the_start_of_the_pattern() {
+    let dir = dir();
+    fs::write(dir.path().join("a.txt"), "a=fish\nfish\na = b\n").unwrap();
+    for args in [&["-e=fish"][..], &["-e", "=fish"], &["--regexp==fish"]] {
+        minigrep(&dir)
+            .args(args)
+            .arg("a.txt")
+            .assert()
+            .success()
+            .stdout("a=fish\n")
+            .stderr("");
+    }
+    minigrep(&dir)
+        .args(["-ne=", "a.txt"])
+        .assert()
+        .success()
+        .stdout("1:a=fish\n3:a = b\n")
+        .stderr("");
+    minigrep(&dir)
+        .args(["--regexp=fish", "a.txt"])
+        .assert()
+        .success()
+        .stdout("a=fish\nfish\n")
+        .stderr("");
+}
+
+#[test]
 fn e_makes_every_argument_that_is_not_an_option_a_file() {
     let dir = dir();
     fs::write(dir.path().join("a.txt"), "one fish\n").unwrap();
@@ -1056,6 +1083,21 @@ fn m_that_is_not_a_number_of_lines_is_wrong_usage() {
                  not a number of lines; try 'minigrep --help'\n"
             ));
     }
+    // As in grep, a `=` right after `-m` is part of the value.
+    minigrep(&dir)
+        .args(["-m=1", "fish", "a.txt"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(
+            "minigrep: invalid value '=1' for '--max-count <NUM>': \
+             not a number of lines; try 'minigrep --help'\n",
+        );
+    minigrep(&dir)
+        .args(["--max-count=1", "fish", "a.txt"])
+        .assert()
+        .success()
+        .stderr("");
 }
 
 #[test]

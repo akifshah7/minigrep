@@ -126,6 +126,16 @@ are left out.
 - A path under a folder is printed as the folder was given, with the way
   down to the file added: `tree/sub/a.txt` for `tree`, `./tree/sub/a.txt`
   for `./tree`.
+- Slashes in a row at the end of the folder are one slash in those paths,
+  as in grep: `tree/sub/a.txt` for `tree//`, and `./a.txt` for `.//`.
+  Slashes in a row anywhere else are printed, as in grep:
+  `tree//sub/a.txt` for `tree//sub`. `walk.rs` cuts them off before the
+  folder is walked, by the rule grep has: `//` alone is left as it is,
+  and `///` is `/`. A path that is not valid UTF-8 can be cut on Unix
+  only.
+- A message about the folder itself names it as it was given, as in
+  grep: `minigrep: locked//: Permission denied`. So does every message
+  about a path that is not a folder, and about a folder without `-r`.
 - A folder that cannot be read is reported like a file that cannot be read.
   The rest of the tree is still searched and the exit code is 2. A folder
   with no files in it, or none that match, is no error and prints nothing,
@@ -765,6 +775,8 @@ The flags:
 - NUM is a whole number, 0 or more. Anything else is wrong usage, reported
   before any input is read, with exit code 2:
   `minigrep: invalid value 'x' for '--after-context <NUM>': not a number of lines; try 'minigrep --help'`.
+- A `=` right after `-A`, `-B` or `-C` is part of the value, as in grep,
+  so `-A=1` is wrong usage. `--after-context=1` is one line.
 - A NUM too big to hold stands for every line there is.
 - `-NUM` is short for `-C NUM`, as in grep: `minigrep -2 fish` is
   `minigrep -C 2 fish`. It is `-C` in everything: `-A` and `-B` win over
@@ -1035,6 +1047,8 @@ $ minigrep -m 2 -n -A 2 fish pond.txt
 - Anything that is not a whole number is wrong usage, reported before any
   input is read, with exit code 2:
   `minigrep: invalid value 'x' for '--max-count <NUM>': not a number of lines; try 'minigrep --help'`.
+  `-m=1` is that too, as in grep: a `=` right after `-m` is part of the
+  value. `--max-count=1` is one line.
 
 All of this is what grep 3.11 does, checked against it, apart from these:
 
@@ -1305,8 +1319,19 @@ About `-e`:
   comes before the `-e`. Without it, the first such argument is the pattern.
 - The value of `-e` can start with `-`, as in `-e -x`. Without `-e` such a
   pattern goes after `--`, as in `minigrep -- -x file`.
-- `-e=foo` searches for `foo`, because clap takes the `=` as a separator.
-  grep searches for `=foo`. That pattern is written `-e =foo`.
+- `-e=foo` searches for `=foo`, as in grep. A `=` right after `-e` is the
+  first character of the pattern, also among other short options as in
+  `-ne=foo`. After the long option one `=` is a separator, as in grep:
+  `--regexp=foo` searches for `foo`, and `--regexp==foo` for `=foo`.
+- clap takes one `=` after a short option as a separator and drops it,
+  and has no setting for that. So `cli.rs` writes a `=` right after a
+  short option that takes a value twice before clap sees the arguments,
+  in the place where it writes out `-NUM`. A pattern that is not valid
+  UTF-8 keeps its `=` too. That takes putting an argument together from
+  bytes, which is done on Unix only.
+- The rule is one for every short option with a value, as in grep. So
+  `-A=1`, `-B=1`, `-C=1` and `-m=1` are wrong usage, because `=1` is no
+  number. `-j=1` is too, which grep has no word on.
 
 About newlines:
 
@@ -2086,6 +2111,8 @@ Consequences:
 - Anything that is not a whole number of 0 or more is wrong usage, with
   exit code 2:
   `minigrep: invalid value 'x' for '--threads <NUM>': not a number of threads; try 'minigrep --help'`.
+  `-j=2` is that too: a `=` right after a short option is part of its
+  value. `--threads=2` is two threads.
 - The output, the messages and the exit code are the same for every NUM.
 - Without `-r`, and for files that are named, `-j` changes nothing.
 
@@ -2260,13 +2287,18 @@ Unit tests never touch the disk and never start a process.
 - `cli.rs`: clap's `debug_assert()` on the argument definition, and a few
   `try_parse_from` cases for defaults and conflicting flags, such as `-C`
   with `-A`. For `-NUM`: what the arguments are rewritten to, and which
-  digits are left alone. For `-j`: each way to write it, a NUM of 0, and
-  a NUM above the bound.
+  digits are left alone. For a `=` right after a short option: the pattern that
+  comes of each way to write `-e=`, what the arguments are rewritten to,
+  which `=` are left alone, a pattern that is not valid UTF-8, and the
+  wrong usage that `-A=1`, `-m=1` and `-j=2` are. For `-j`: each way to
+  write it, a NUM of 0, and a NUM above the bound.
 - `walk.rs`: tables of cases for the globs: what a glob matches, each part
   of the syntax, the globs that cannot be used, and which files are searched
   when `--include` and `--exclude` come together. What an error of the
   walker is reported as: the error of the operating system for a folder,
-  and one warning for each line of an ignore file that cannot be used. The
+  and one warning for each line of an ignore file that cannot be used.
+  What is left of a folder that ends in slashes in a row, and that an
+  error about that folder names it as it was given. The
   walking itself has no unit tests, since it needs a disk, and is covered
   end to end.
 - `threads.rs`: the order of what is handed back, with items that take
@@ -2305,7 +2337,8 @@ gets one test; combinations stay in the unit tests.
 - Folder search: recursion, hidden files left out and taken in with
   `--hidden`, a hidden path given directly,
   `--include` and `--exclude` alone, repeated and together, a file given
-  directly, no path at all, file-name prefixes, sorted order,
+  directly, no path at all, file-name prefixes, slashes in a row at the
+  end of a folder, sorted order,
   symlinks named and found, a socket, a folder that cannot be read, and the
   file the output goes to. These tests passed unchanged through the swap
   from `walkdir` to `ignore`, and all but the one on git-ignored files when

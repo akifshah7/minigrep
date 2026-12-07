@@ -109,7 +109,10 @@ impl Walk {
     /// The regular files under `root`, each folder's entries in the order of
     /// their names as bytes. A path is `root` as it was given with the way
     /// down to the file added, or only the way down when `root` is `implied`:
-    /// the working directory, searched because no path was given.
+    /// the working directory, searched because no path was given. As in
+    /// grep, slashes in a row at the end of `root` are one slash in the
+    /// paths under it, and are left as they are where `root` itself is
+    /// named, as it is when it cannot be read.
     ///
     /// A symlink is not followed and what it points at is not searched,
     /// unless it is `root` itself. Whatever else is not a regular file, such
@@ -129,7 +132,8 @@ impl Walk {
     /// The globs are tried on files only. A folder is gone into whatever its
     /// name is.
     fn files_under<'a>(&'a self, root: &Path, implied: bool) -> impl Iterator<Item = Input> + 'a {
-        let root = root.to_path_buf();
+        let given = root.to_path_buf();
+        let root = with_one_slash_at_the_end(root).to_path_buf();
         let mut builder = WalkBuilder::new(&root);
         let (hidden, rules) = (self.hidden, self.ignore_rules);
         builder
@@ -157,7 +161,7 @@ impl Walk {
                     // What is wrong with the ignore files of a folder comes
                     // with the folder, which is read all the same.
                     if let Some(err) = entry.error() {
-                        say(err, None, &root, &mut said);
+                        say(err, None, &given, &mut said);
                     }
                     let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
                     if is_file && self.wants(entry.file_name()) {
@@ -169,7 +173,7 @@ impl Walk {
                         file = Some(Input::File { path, named: false });
                     }
                 }
-                Err(err) => say(&err, None, &root, &mut said),
+                Err(err) => say(&err, None, &given, &mut said),
             }
             file.into_iter().chain(said)
         })
@@ -192,15 +196,52 @@ fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
+/// `folder` with the slashes it ends in cut down to one: `tree/` for
+/// `tree//`, and `./` for `.///`. The files under it are named with what
+/// is left, as in grep, which names `tree/a.txt` for `tree//`.
+///
+/// The rule is that of grep, and so are its two odd ends: `//` on its own
+/// is left as it is, and `///` is `/`. Slashes anywhere else are left
+/// alone.
+fn with_one_slash_at_the_end(folder: &Path) -> &Path {
+    let bytes = folder.as_os_str().as_encoded_bytes();
+    let mut len = bytes.len();
+    if len > 2 && bytes[len - 1] == b'/' {
+        while len > 1 && bytes[len - 2] == b'/' {
+            len -= 1;
+        }
+    }
+    cut_to(folder, len)
+}
+
+/// The first `len` bytes of `path`, the last of which is a `/`.
+#[cfg(unix)]
+fn cut_to(path: &Path, len: usize) -> &Path {
+    use std::os::unix::ffi::OsStrExt;
+
+    Path::new(OsStr::from_bytes(&path.as_os_str().as_bytes()[..len]))
+}
+
+/// The first `len` bytes of `path`, the last of which is a `/`. Only text
+/// can be cut here, so a path that is not valid UTF-8 is left as it is.
+#[cfg(not(unix))]
+fn cut_to(path: &Path, len: usize) -> &Path {
+    path.to_str().map_or(path, |text| Path::new(&text[..len]))
+}
+
 /// Adds to `said` what there is to say of an error of the walk under
 /// `root`: a failure for a folder that could not be read, and a warning for
 /// a line of an ignore file that cannot be used. One error can hold
 /// several, as it does for an ignore file with two such lines. `path` is the
 /// one the errors around `err` gave for it, if any did.
+///
+/// `root` is the folder as it was given. An error about the folder itself
+/// names it that way, also when the walk was handed it with fewer slashes
+/// at its end: two paths are the same when their parts are.
 fn say(err: &ignore::Error, path: Option<&Path>, root: &Path, said: &mut Vec<Input>) {
     use ignore::Error;
 
-    let at = |path: Option<&Path>| path.unwrap_or(root).to_path_buf();
+    let at = |path: Option<&Path>| path.filter(|&path| path != root).unwrap_or(root).to_path_buf();
     match err {
         Error::Partial(errs) => errs.iter().for_each(|err| say(err, path, root, said)),
         Error::WithPath { path, err } => say(err, Some(path), root, said),
@@ -381,6 +422,72 @@ mod tests {
     fn error_without_a_path_is_about_the_folder_that_is_walked() {
         let err = ignore::Error::Io(io::Error::from_raw_os_error(13));
         assert_eq!(said(err)[0].1, "tree");
+    }
+
+    #[test]
+    fn error_about_the_folder_that_is_walked_names_it_as_it_was_given() {
+        let denied = || ignore::Error::Io(io::Error::from_raw_os_error(13));
+        let named = |root: &str, path: &str| {
+            let mut said = Vec::new();
+            say(&with_path(path, denied()), None, Path::new(root), &mut said);
+            match said.pop() {
+                Some(Input::Failed { path, .. }) => path.to_str().unwrap().to_string(),
+                _ => panic!("no failure"),
+            }
+        };
+        // The walk is handed `tree/` for `tree//`.
+        assert_eq!(named("tree//", "tree/"), "tree//");
+        assert_eq!(named("tree", "tree"), "tree");
+        assert_eq!(named(".///", "./"), ".///");
+        // What is under the folder is named as the walk names it.
+        assert_eq!(named("tree//", "tree/locked"), "tree/locked");
+        assert_eq!(named("tree//", "tree/tree"), "tree/tree");
+    }
+
+    #[test]
+    fn slashes_in_a_row_at_the_end_of_a_folder_are_cut_down_to_one() {
+        // (folder, what the walk is handed)
+        let cases = [
+            ("tree//", "tree/"),
+            ("tree///", "tree/"),
+            ("tree/sub////", "tree/sub/"),
+            (".//", "./"),
+            ("..//", "../"),
+            ("/tmp//", "/tmp/"),
+            ("a//", "a/"),
+            // As in grep, `//` alone stays and `///` is the root.
+            ("///", "/"),
+            ("////", "/"),
+            ("//", "//"),
+            // Nothing to cut.
+            ("tree", "tree"),
+            ("tree/", "tree/"),
+            (".", "."),
+            ("./", "./"),
+            ("/", "/"),
+            ("", ""),
+            // Slashes anywhere else are left alone.
+            ("tree//sub", "tree//sub"),
+            ("tree//sub//", "tree//sub/"),
+            ("//tree", "//tree"),
+            ("//tree//", "//tree/"),
+            ("tree/.//", "tree/./"),
+            ("café//", "café/"),
+        ];
+        for (folder, expected) in cases {
+            let cut = with_one_slash_at_the_end(Path::new(folder));
+            assert_eq!(cut.as_os_str(), expected, "{folder}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn slashes_are_cut_at_the_end_of_a_folder_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let folder = Path::new(OsStr::from_bytes(b"tr\xe9e///"));
+        let cut = with_one_slash_at_the_end(folder);
+        assert_eq!(cut.as_os_str().as_bytes(), b"tr\xe9e/");
     }
 
     #[test]

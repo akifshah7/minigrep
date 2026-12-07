@@ -502,11 +502,16 @@ fn o_with_v_prints_the_parts_that_match_of_the_context_lines() {
 fn context_that_is_not_a_number_of_lines_is_wrong_usage() {
     let dir = pond();
     // (flags, the flag and value as the message has them)
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["-A", "x"], "'x' for '--after-context <NUM>'"),
         (&["-B", "-1"], "'-1' for '--before-context <NUM>'"),
         (&["-C", "1.5"], "'1.5' for '--context <NUM>'"),
         (&["--context="], "'' for '--context <NUM>'"),
+        // As in grep, a `=` right after a short option is part of the value.
+        (&["-A=1"], "'=1' for '--after-context <NUM>'"),
+        (&["-B=1"], "'=1' for '--before-context <NUM>'"),
+        (&["-C=1"], "'=1' for '--context <NUM>'"),
+        (&["-nC=1"], "'=1' for '--context <NUM>'"),
     ];
     for (flags, named) in cases {
         minigrep(&dir)
